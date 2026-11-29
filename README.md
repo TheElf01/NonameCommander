@@ -1,3 +1,7 @@
+If you enjoy this project and want to support my retro DOS coding, you can [buy me a coffee on Ko-fi](https://ko-fi.com/theelf286) ☕💾
+
+
+
 Noname Commander (NC) by theelf
 
 Needs
