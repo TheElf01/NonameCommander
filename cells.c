@@ -1,16 +1,4 @@
-/*
- * CELLS - simple spreadsheet for DOS, with the same look as NC
- * OpenWatcom C89, small model. No printf, no floating point (no emulator
- * or 8087 needed): numbers are integers with 2 fixed decimals.
- *
- * Keys: arrows, PgUp/PgDn, Home, Ctrl+Home, Tab, Enter (down)
- *   typing = edit cell, F2 = edit contents, Del/F8 = clear cell
- *   F1 help, F3 open, F4 save as, Ctrl+S save, F5 copy, F6 paste,
- *   F7 go to cell, F9 decimals, F10 quit, Alt+A / Alt+Z column width,
- *   Alt+S sum of the cells above (or to the left)
- * Formulas: =A1+B2*3  (  )  %   SUM(A1:A9)  AVG  MIN  MAX  COUNT
- * Usage: cells [file.hoj]
- */
+
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -70,22 +58,21 @@ static const char *errn[] = { "", "#DIV/0", "#REF", "#SYNT", "#LOOP", "#OVFL" };
 typedef struct {
     char *s;
     long v;
-    unsigned char st, e, k;   /* st: 0 dirty 1 calculating 2 ready; k: 0 empty 1 num 2 text 3 formula */
+    unsigned char st, e, k;
 } CELL;
 
 static CELL sh[NR_][NC_];
 static int cw[NC_];
-static char au[NC_];             /* 1 = automatic width */
+static char au[NC_];
 static int needfit;
-static int cc, cr, tr, lc;       /* cursor, top row and column */
-static int decm = 3;             /* 0,1,2 decimals, 3 = auto */
+static int cc, cr, tr, lc;
+static int decm = 3;
 static int modif;
 static char fname[80];
 static char msg[64];
 static char clip[ELEN + 6];
 static int clipc, clipr, hasclip;
 
-/* ---------------- video ---------------- */
 enum { H_CELL, H_CUR, H_HDR, H_HDRC, H_BAR, H_KEYN, H_KEYL, H_DLG, H_INP, H_BTN, H_BTNF,
        H_ERR, H_ERSH, H_ERRV, H_EDIT, H_STAT, H_LINE, H_SELD, H_LCD, H_LCDD, H_LCDB };
 static unsigned char colc[] = { 0x1F,0x30,0x70,0x8F,0x30,0x07,0x30,0x30,0x0F,0x70,0x2F,0x4F,0x40,0x1C,0x0F,0x2F,0x19,0x0F,0x0A,0x02,0x08 };
@@ -297,7 +284,6 @@ static void buttonx(int x, int y, const char *s, int focus, int sh_)
 }
 #define button(x, y, s, f) buttonx(x, y, s, f, H_DLG)
 
-/* ---------------- keyboard ---------------- */
 static unsigned normkey(unsigned k)
 {
     if ((k & 0xFF) == 0xE0 && (k >> 8)) k &= 0xFF00;
@@ -313,7 +299,6 @@ static unsigned getkey(void)
     return normkey(_bios_keybrd(_KEYBRD_READ));
 }
 
-/* ---------------- dialogs ---------------- */
 static int askkey(const char *title, const char *l1)
 {
     int f = 0, c;
@@ -413,7 +398,6 @@ static void helpbox(void)
     getkey();
 }
 
-/* ---------------- sheet: calculation ---------------- */
 static int perr, depth;
 static const char *ip;
 
@@ -442,7 +426,6 @@ static long numtok(int comma)
     return v + f;
 }
 
-/* ip on a letter: reads A1..Z99. returns 0 if it is not a reference */
 static int refparse(int *c, int *r)
 {
     const char *q = ip;
@@ -519,7 +502,7 @@ static long func(const char *w)
     long v;
     a.sum = 0; a.mn = 0; a.mx = 0; a.n = 0;
     a.mode = !strcmp(w, "MUL") ? 1 : !strcmp(w, "DIV") ? 2 : 0;
-    ip++;                       /* ( */
+    ip++;
     for (;;) {
         skipsp();
         if (*ip == ')') { ip++; break; }
@@ -724,7 +707,6 @@ static void fmtnum(char *o, long v)
     else if (dm == 2) fmt(o, ".%02d", (int)f);
 }
 
-/* copies a formula adjusting the references (for pasting) */
 static void adjref(const char *s, char *d, int dc, int dr)
 {
     const char *q;
@@ -752,7 +734,6 @@ static void adjref(const char *s, char *d, int dc, int dr)
     *d = 0;
 }
 
-/* ---------------- files ---------------- */
 static char rb[512], wb[1024];
 static int rpos, rlen, wlen;
 
@@ -849,7 +830,6 @@ static int loadfile(const char *name)
     return 1;
 }
 
-/* ---------------- screen ---------------- */
 static int lastvis(int l)
 {
     int x = 3, c = l;
@@ -937,13 +917,13 @@ static void draw(void)
     if (needfit) fitall();
     ensure();
     last = lastvis(lc);
-    /* formula bar */
+
     refname(t, cc, cr);
     fmt(o, " %-5s", t);
     vputsn(0, 0, H_BAR, o, 7);
     p = &sh[cr][cc];
     vputsn(7, 0, H_CELL, p->s ? p->s : "", 73);
-    /* column header */
+
     vputsn(0, 1, H_HDR, "", 3);
     x = 3;
     for (c = lc; c <= last; c++) {
@@ -954,7 +934,7 @@ static void draw(void)
         x += w;
     }
     if (x < 80) hline(x, 1, 80 - x, H_HDR, ' ');
-    /* rows */
+
     for (y = 0; y < VROWS; y++) {
         int r = tr + y;
         if (r >= NR_) { hline(0, 2 + y, 80, H_CELL, ' '); continue; }
@@ -968,7 +948,7 @@ static void draw(void)
         }
         if (x < 80) hline(x, 2 + y, 80 - x, H_CELL, ' ');
     }
-    /* status line */
+
     p = &sh[cr][cc];
     perr = 0;
     evalcell(cc, cr);
@@ -985,7 +965,6 @@ static void draw(void)
     drawkeys();
 }
 
-/* edits the current cell in the top bar. returns the key that ended it (0 = Esc) */
 static char eb[ELEN + 2];
 
 static unsigned editcell(int first)
@@ -1215,7 +1194,6 @@ static int csvsave(const char *name)
     return ok;
 }
 
-/* 1 = opened, 0 = error, -1 = cancelled */
 static int openany(const char *name)
 {
     char spec[40];
@@ -1252,20 +1230,14 @@ static int doexit(void)
     return 1;
 }
 
-/* ---------------- CD player (Ctrl+P) ----------------
- * Uses MSCDEX (INT 2Fh): the drive itself plays the audio and NC only
- * sends it commands, so the music keeps playing even if you close the window
- * or run programs. MSCDEX or SHSUCDX must be loaded and the drive
- * connected with the audio cable to the sound card.
- */
 #pragma pack(1)
 typedef struct {
     unsigned char len, unit, cmd;
     unsigned status;
     unsigned char res[8];
-    unsigned char media;        /* ioctl: descriptor; play: 0 = HSG address */
-    unsigned long addr;         /* ioctl: pointer to the block; play: start sector */
-    unsigned long num;          /* ioctl: bytes; play: number of sectors */
+    unsigned char media;
+    unsigned long addr;
+    unsigned long num;
     unsigned long vol;
 } CDREQ;
 #pragma pack()
@@ -1293,7 +1265,6 @@ static unsigned cdreq(CDREQ *rq)
     return rq->status;
 }
 
-/* IOCTL: out=0 reads, out=1 writes; cb is the control block */
 static unsigned cdctl(int out, unsigned char *cb, unsigned n)
 {
     CDREQ rq;
@@ -1305,7 +1276,6 @@ static unsigned cdctl(int out, unsigned char *cb, unsigned n)
     return cdreq(&rq);
 }
 
-/* commands without data: 133 = stop/pause, 136 = resume */
 static void cdsimple(int cmd)
 {
     CDREQ rq;
@@ -1325,7 +1295,6 @@ static int cdaudio(int t)
     return !(cdtc[t] & 0x40);
 }
 
-/* reads the disc index; returns the number of tracks or 0 */
 static int cdtoc(void)
 {
     unsigned char cb[8];
@@ -1346,7 +1315,6 @@ static int cdtoc(void)
     return cdlast - cdfirst + 1;
 }
 
-/* plays from track t to the end of the disc */
 static void cdplay(int t)
 {
     CDREQ rq;
@@ -1370,7 +1338,6 @@ static void cdsetvol(void)
     cdctl(1, cb, 9);
 }
 
-/* next audio track in direction d */
 static int cdstep(int d)
 {
     int t = cdsel, n = cdntr;
@@ -1383,8 +1350,6 @@ static int cdstep(int d)
     return cdsel;
 }
 
-/* the Q subcode comes in BCD in some drivers and in binary in others:
- * if a value that is not BCD shows up it is converted to binary */
 static int bcdok(unsigned char b)
 {
     return (b >> 4) < 10 && (b & 15) < 10;
@@ -1398,8 +1363,7 @@ static int cdval(unsigned char b)
 
 static int cdtrack(unsigned char b)
 {
-    /* the track number can come in BCD or binary (0x10 = 10 or 16):
-       if both are valid, the one closest to the current track is chosen */
+
     int bin = b, bcd = bcdok(b) ? (b >> 4) * 10 + (b & 15) : -1;
     int vb = bin >= cdfirst && bin <= cdlast, vd = bcd >= cdfirst && bcd <= cdlast;
     if (vb && vd && bin != bcd)
@@ -1409,7 +1373,6 @@ static int cdtrack(unsigned char b)
     return bin;
 }
 
-/* waits for a key; returns 0 every second to refresh */
 static unsigned cdkey(void)
 {
     unsigned __far *tick = (unsigned __far *)MK_FP(0x40, 0x6C);
@@ -1420,7 +1383,6 @@ static unsigned cdkey(void)
     return normkey(_bios_keybrd(_KEYBRD_READ));
 }
 
-/* big 3x3 digit with half blocks (DB = full, DF = top, DC = bottom) */
 #define BF "\xDB"
 #define BU "\xDF"
 #define BD "\xDC"
@@ -1442,7 +1404,6 @@ static void cdbig(int x, int y, int d, int a)
     vputsn(x, y + 2, a, sg[d][2], 3);
 }
 
-/* 7-column button with the symbol centered and a shadow */
 static void cdbtn(int x, int y, const char *g, int focus)
 {
     char b[8];
@@ -1531,7 +1492,7 @@ static void cdplayer(void)
         }
         blink ^= 1;
         lx = ix + 3;
-        /* black LCD screen */
+
         for (r = 2; r <= 9; r++) hline(ix, y + r - 1, iw, H_LCD, ' ');
         vput(ix, y + 1, H_LCDB, 0xDA); hline(ix + 1, y + 1, iw - 2, H_LCDB, 0xC4); vput(ix + iw - 1, y + 1, H_LCDB, 0xBF);
         for (r = 3; r <= 8; r++) { vput(ix, y + r - 1, H_LCDB, 0xB3); vput(ix + iw - 1, y + r - 1, H_LCDB, 0xB3); }
@@ -1566,18 +1527,18 @@ static void cdplayer(void)
             vputsn(lx + 30, y + 4, H_LCDD, t, 15);
             fmt(t, "Disc %d:%02d", (int)(tot / 60), (int)(tot % 60));
             vputsn(lx + 30, y + 5, H_LCDD, t, 15);
-            /* track progress */
+
             n = 0;
             if ((playing || paused) && tl > 0) n = (mn * 60 + sc) * 44 / tl;
             if (n > 44) n = 44;
             for (i = 0; i < 44; i++) vput(lx + i, y + 7, i < n ? H_LCD : H_LCDD, i < n ? 0xDB : 0xB0);
-            /* volume */
+
             n = cdvol * 30 / 255;
             vputsn(x + 2, y + 10, H_DLG, " Volume", 8);
             for (i = 0; i < 30; i++) vput(x + 10 + i, y + 10, H_DLG, i < n ? 0xDB : 0xB0);
             fmt(t, " %3d%%", cdvol * 100 / 255);
             vputsn(x + 40, y + 10, H_DLG, t, w - 42);
-            /* tracks */
+
             for (i = 0; i < 32; i++) {
                 int tn = i + 1, cx0 = x + 3 + (i % 16) * 3, cy0 = y + 12 + i / 16;
                 if (tn >= cdfirst && tn <= cdlast) {
@@ -1586,7 +1547,7 @@ static void cdplayer(void)
                 } else vputsn(cx0, cy0, H_DLG, "", 3);
             }
         }
-        /* buttons */
+
         vputsn(x + 2, y + 11, H_DLG, "", w - 4);
         for (r = 15; r <= 17; r++) vputsn(x + 2, y + r - 1, H_DLG, "", w - 4);
         cdbtn(x + 3, y + 15, "\x11\x11", 0);

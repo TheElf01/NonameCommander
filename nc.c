@@ -1,26 +1,4 @@
-/*
- * NC - simple Norton Commander clone for DOS
- * OpenWatcom C89, small model
- *   nc86.exe  : 8088/8086 (XT)  -0
- *   nc286.exe : 286             -2
- *
- * Keys: arrows/PgUp/PgDn/Home/End, Tab changes panel, Ins selects,
- *   + selects with mask, - unselects with mask,
- *   Enter enters/runs, Ctrl+Enter or Ctrl+J copies the name to the command line,
- *   Alt+letter searches, F3 view, F5 copy, F6 move, F7 make dir,
- *   F4 edit, Alt+F7 make file, F8 delete, F9 menu, F10 quit, Alt+F1/Alt+F2 drive,
- *   Ctrl+R reread, Ctrl+O show user screen, Ctrl+C calculator,
- *   Ctrl+F find files and text inside files,
- *   Ctrl+P CD player (works on any screen).
- *   Enter on a file whose extension is in the NC.EXT list runs its program.
- *
- * If started with NC.COM (resident loader), NC exits completely to
- * run programs and the loader opens it again. The state is kept
- * in the loader's RAM, not on disk. If the EXE is started alone,
- * it uses system().
- *
- * It does not use printf or FILE to keep the EXE and the memory small.
- */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,6 +72,7 @@ static void my_freemem(unsigned seg)
 #define K_BS    0x0E08
 #define K_CTRLR 0x1312
 #define K_CTRLO 0x180F
+#define K_CTRLU 0x1615
 #define K_F1    0x3B00
 #define K_F2    0x3C00
 #define K_SF7   0x5A00
@@ -128,6 +107,7 @@ static void my_freemem(unsigned seg)
 
 typedef struct {
     char name[13];
+    char lfn[24];
     unsigned char attr;
     unsigned char sel;
     long size;
@@ -140,16 +120,19 @@ typedef struct {
     int n, cap, cur, top, x, nsel, brief, sort;
 } PANEL;
 
+/* Area que se guarda en NC.COM cuando NC ejecuta un programa. NC.COM la devuelve
+   cuando NC vuelve, asi los paneles quedan como estaban. El orden y el tamano
+   tienen que coincidir con ncl.asm (256 bytes). */
 typedef struct {
     char path[2][80];
     char cur[2][13];
     int top[2];
-    int act;
+    int activo;
     int brief[2];
     int sort[2];
+    int scheme, clock, confx;
 } STATE;
 
-/* area shared with NC.COM (same order as in ncl.asm) */
 #pragma pack(1)
 typedef struct {
     char sig[4];
@@ -160,14 +143,20 @@ typedef struct {
 } LSHARE;
 #pragma pack()
 
+/* Cada A_xxx es un indice en la tabla de atributos del esquema activo.
+   colc = Color 1, colc2 = Color 2 (estilo NC 5.51), colm = blanco y negro.
+   Cada atributo es el byte de video: fondo en el nibble alto, letra en el bajo. */
 enum { A_NORM, A_DIR, A_CUR, A_SEL, A_SELCUR, A_BORD, A_KEYN, A_KEYL,
-       A_DLG, A_ERR, A_CMD, A_HEAD, A_SELD, A_HOT, A_SELHOT, A_INP, A_BTN, A_BTNF, A_ERSH, A_TXT, A_LCD, A_LCDD, A_LCDB };
-static unsigned char colc[] = { 0x1B,0x1F,0x30,0x1E,0x3E,0x1B,0x07,0x30,0x30,0x4F,0x07,0x1E,0x0F,0x3E,0x0E,0x0F,0x70,0x2F,0x40,0x1F,0x0A,0x02,0x08 };
-static unsigned char colm[] = { 0x07,0x0F,0x70,0x0F,0x70,0x07,0x07,0x70,0x70,0x70,0x07,0x0F,0x07,0x70,0x07,0x07,0x07,0x0F,0x70,0x07,0x0F,0x07,0x07 };
+       A_DLG, A_ERR, A_CMD, A_HEAD, A_SELD, A_HOT, A_SELHOT, A_INP, A_BTN, A_BTNF, A_ERSH, A_TXT, A_LCD, A_LCDD, A_LCDB, A_MBLUE, A_YEL, A_BTNH, A_CLOCK, A_FIND, A_LCDY };
+static unsigned char colc[] = { 0x1B,0x1F,0x30,0x1E,0x3E,0x1B,0x07,0x30,0x30,0x4F,0x07,0x1E,0x0F,0x3E,0x0E,0x0F,0x70,0x2F,0x40,0x1F,0x0A,0x02,0x08,0x30,0x30,0x30,0x30,0x30,0x0E };
+static unsigned char colm[] = { 0x07,0x0F,0x70,0x0F,0x70,0x07,0x07,0x70,0x70,0x70,0x07,0x0F,0x07,0x70,0x07,0x07,0x07,0x0F,0x70,0x07,0x0F,0x07,0x07,0x70,0x70,0x70,0x70,0x70,0x0F };
+static unsigned char colc2[] = { 0x1F,0x1F,0x30,0x1E,0x3E,0x1F,0x0C,0x70,0x70,0x4F,0x07,0x1A,0x20,0x7C,0x2C,0x70,0x3E,0x2E,0x40,0x1F,0x0A,0x02,0x08,0x71,0x7E,0x30,0x30,0x3F,0x0E };
 static unsigned char *col;
+static int cscheme, mostrar_reloj = 1, confirmar_salida;
+static unsigned injkey;
 
-static PANEL pan[2];
-static int act;
+static PANEL paneles[2];
+static int activo;
 static char cmd[128];
 static int cmdlen;
 static unsigned short __far *vid;
@@ -194,9 +183,6 @@ static const char *altkeys[10] = { "DrvL","DrvR","","","","Rename","MkFile","","
 static int shownalt;
 static const char *viewkeys[10] = { "","","Quit","Hex/Txt","","","Find","","","Quit" };
 
-/* ---------------- text format (replaces sprintf) ----------------
- * supports %s %c %d %u %X with -, 0, width, .precision (in %s) and l
- */
 static int vfmt(char *o, const char *f, va_list ap)
 {
     static const char hx[] = "0123456789ABCDEF";
@@ -276,27 +262,24 @@ static void dputs(const char *s)
     write(1, s, strlen(s));
 }
 
-/* ---------------- critical errors (INT 24h) ---------------- */
+/* Errores criticos de DOS (INT 24h): se contestan 'fallar' para que un disquete
+   sin disco no muestre el mensaje Abort/Retry/Fail sobre la pantalla de NC. */
 static int __far hardh(unsigned deverr, unsigned errcode, unsigned __far *devhdr)
 {
     (void)deverr; (void)errcode; (void)devhdr;
     return _HARDERR_FAIL;
 }
 
-/* Ctrl+C must not stop the program */
 static void __interrupt __far noint23(void)
 {
 }
 
-/* ---------------- keyboard ---------------- */
 static void drawclock(int force);
-static void drawkeys(const char **lab);
+static void dibujar_teclas(const char **lab);
 static void vbflush(void);
 
 static unsigned lastraw;
 
-/* drops the repeats of the key just read:
- * this way an arrow key stops when released, even if drawing is slow */
 static void drainkey(void)
 {
     while (_bios_keybrd(_KEYBRD_READY) == lastraw) _bios_keybrd(_KEYBRD_READ);
@@ -305,7 +288,7 @@ static void drainkey(void)
 static void cdplayer(void);
 static void calcpop(void);
 static int incd, incalc;
-/* fixed buffers: inside the editor dynamic memory may be used up */
+
 static unsigned short popbuf[56 * 21];
 static unsigned long cdts_s[100];
 static unsigned char cdtc_s[100];
@@ -325,14 +308,15 @@ static unsigned getkey(void)
     unsigned k;
     unsigned __far *tick = (unsigned __far *)MK_FP(0x40, 0x6C);
     unsigned last = *tick;
+    if (injkey) { k = injkey; injkey = 0; return k; }
     for (;;) {
         if (vbon && !_bios_keybrd(_KEYBRD_READY)) vbflush();
         while (!_bios_keybrd(_KEYBRD_READY)) {
             if (clockon && *tick - last >= 18) { last = *tick; drawclock(0); vbflush(); }
-            /* with Alt pressed the alternative keys are shown */
+
             if (clockon) {
                 int al = (*(unsigned char __far *)MK_FP(0x40, 0x17) & 8) != 0;
-                if (al != shownalt) { drawkeys(al ? altkeys : mainkeys); vbflush(); }
+                if (al != shownalt) { dibujar_teclas(al ? altkeys : mainkeys); vbflush(); }
                 if (al) altarmed = 1;
                 else if (altarmed) { altarmed = 0; return K_F9; }
             }
@@ -341,9 +325,9 @@ static unsigned getkey(void)
         altarmed = 0;
         lastraw = k;
         k = normkey(k);
-        /* Ctrl+P opens the CD player from any screen */
+
         if (k == K_CTRLP && !incd && !incalc) { cdplayer(); continue; }
-        /* Alt+C: floating calculator from the viewer / editor (in the panels it is Ctrl+C) */
+
         if ((k == K_ALTC || k == K_CTRLC) && !clockon && !incd) { calcpop(); continue; }
         return k;
     }
@@ -357,7 +341,6 @@ static int escpressed(void)
     return 0;
 }
 
-/* ---------------- screen ---------------- */
 static void scur(int x, int y)
 {
     union REGS r;
@@ -381,7 +364,7 @@ static void vinit(void)
     if (r.h.al == 7) {
         mono = 1;
         vid = (unsigned short __far *)MK_FP(0xB000, 0);
-        /* MDA has only 4 KB of video: the copy goes to memory */
+
         if (!usrm) usrm = (unsigned short __far *)_fmalloc(4000);
         usr = usrm;
     } else {
@@ -391,10 +374,10 @@ static void vinit(void)
             r.x.ax = 3;
             int86(0x10, &r, &r);
         }
-        /* color: the copy goes to video page 1, uses no RAM */
+
         usr = (unsigned short __far *)MK_FP(0xB800, 0x1000);
     }
-    col = mono ? colm : colc;
+    col = mono ? colm : (cscheme == 1 ? colc2 : (cscheme == 2 ? colm : colc));
 }
 
 static void saveusr(void)
@@ -407,7 +390,7 @@ static void saveusr(void)
     ucx = r.h.dl; ucy = r.h.dh;
 }
 
-static void showusr(void)
+static void mostrar_pantalla_usuario(void)
 {
     int i;
     unsigned short __far *rv = vbon ? vreal : vid;
@@ -415,8 +398,8 @@ static void showusr(void)
     scur(ucx, ucy);
 }
 
-/* double buffer for the viewer and the editor: drawn in RAM and copied
-   whole to video right at the start of the vertical retrace (no tearing) */
+/* Buffer doble para el visor y el editor: se dibuja en RAM y despues se copia
+   a video de una vez, para que no parpadee en la placa ISA. */
 static void vbstart(void)
 {
     if (vbon) return;
@@ -442,7 +425,6 @@ static void vbflush(void)
     _fmemcpy(vreal, (void __far *)vbuf, 4000);
 }
 
-/* copy without waiting for the retrace (for progress bars) */
 static void vbflushq(void)
 {
     if (!vbon || !vdirty) return;
@@ -473,7 +455,6 @@ static void hline(int x, int y, int w, int a, int c)
     while (w-- > 0) *p++ = v;
 }
 
-/* writes s in w columns, pads with spaces */
 static void vputsn(int x, int y, int a, const char *s, int w)
 {
     unsigned short __far *p = vid + y * 80 + x;
@@ -483,10 +464,26 @@ static void vputsn(int x, int y, int a, const char *s, int w)
     while (w > 0) { *p++ = at | ' '; w--; }
 }
 
+static int tealtitle(const char *t)
+{
+    static const char *const l[] = { "Find files", "Found", "Searching", "System information", "Directory",
+        "Calculating...", "Mass rename", "Preview", "Editor help", "CD Player", "Configuration", "Copy diskette", "Format diskette", "Label disk", "Calculator", "PicoGUS CD-Rom List", "Menu F2", NULL };
+    int i;
+    if (!t) return 0;
+    for (i = 0; l[i]; i++) if (!strcmp(t, l[i])) return 1;
+    return 0;
+}
+
 static void box(int x, int y, int w, int h, int a, const char *title)
 {
     int i;
     char t[70];
+    if (cscheme == 1 && !mono && a == A_DLG) {
+        if (tealtitle(title)) { col[A_DLG] = 0x3F; col[A_YEL] = 0x3E; }
+        else { col[A_DLG] = 0x70; col[A_YEL] = 0x7E; }
+        if (col[A_DLG] == 0x3F) { col[A_BTN] = 0x7E; col[A_BTNH] = 0x70; col[A_ERSH] = 0x30; }
+        else { col[A_BTN] = 0x3E; col[A_BTNH] = 0x30; col[A_ERSH] = 0x40; }
+    }
     vput(x, y, a, 0xC9); hline(x + 1, y, w - 2, a, 0xCD); vput(x + w - 1, y, a, 0xBB);
     for (i = 1; i < h - 1; i++) {
         vput(x, y + i, a, 0xBA); hline(x + 1, y + i, w - 2, a, ' '); vput(x + w - 1, y + i, a, 0xBA);
@@ -497,7 +494,7 @@ static void box(int x, int y, int w, int h, int a, const char *title)
         vputsn(x + (w - i) / 2, y, a, t, i);
     }
     vdirty = 1;
-    /* shadow to the right and below */
+
     if (x + w + 2 <= 80 && y + h < 24) {
         unsigned short __far *p;
         unsigned sa = (unsigned)(mono ? 0x07 : 0x08) << 8;
@@ -511,7 +508,6 @@ static void box(int x, int y, int w, int h, int a, const char *title)
     }
 }
 
-/* text with the first letter highlighted (hotkey) */
 static void vputhot(int x, int y, int a, int ah, const char *s, int w)
 {
     int i = 0;
@@ -520,29 +516,44 @@ static void vputhot(int x, int y, int a, int ah, const char *s, int w)
     if (s[i] && i < w) vput(x + i, y, ah, s[i]);
 }
 
-/* button with shadow (takes 2 rows) */
 static void buttonx(int x, int y, const char *s, int focus, int sh)
 {
     int l = strlen(s);
     vputsn(x, y, focus ? A_BTNF : A_BTN, s, l);
+    if (cscheme == 1 && !mono) {
+        const char *q = s;
+        int hp;
+        while (*q == ' ') q++;
+        hp = q - s;
+        if (strstr(s, "Cancel")) hp = strstr(s, "Cancel") - s + 1;
+        else if (strstr(s, "Clear")) hp = strstr(s, "Clear") - s + 3;
+        if (*q) vput(x + hp, y, focus ? A_SELD : A_BTNH, s[hp]);
+    }
+    if (cscheme == 1 && !mono && col[A_DLG] == 0x3F) sh = A_ERSH;
     vput(x + l, y, sh, 0xDC);
     hline(x + 1, y + 1, l, sh, 0xDF);
 }
 #define button(x, y, s, f) buttonx(x, y, s, f, A_DLG)
 
-static void drawkeys(const char **lab)
+static void dibujar_teclas(const char **lab)
 {
     int i;
     char n[4];
     shownalt = (lab == altkeys);
     for (i = 0; i < 10; i++) {
-        fmt(n, "%2d", i + 1);
-        vputsn(i * 8, 24, A_KEYN, n, 2);
-        vputsn(i * 8 + 2, 24, A_KEYL, lab[i], 6);
+        if (cscheme == 1 && !mono) {
+            fmt(n, "%d", i + 1);
+            if (i) vput(i * 8 - 1, 24, A_KEYN, ' ');
+            vputsn(i * 8, 24, A_KEYN, n, i < 9 ? 1 : 2);
+            vputsn(i * 8 + (i < 9 ? 1 : 2), 24, A_MBLUE, lab[i], 6);
+        } else {
+            fmt(n, "%2d", i + 1);
+            vputsn(i * 8, 24, A_KEYN, n, 2);
+            vputsn(i * 8 + 2, 24, A_KEYL, lab[i], 6);
+        }
     }
 }
 
-/* ---------------- dialogs ---------------- */
 static void msgbox(const char *title, const char *text)
 {
     box(10, 9, 60, 6, A_ERR, title);
@@ -553,7 +564,6 @@ static void msgbox(const char *title, const char *text)
     cshape(1);
 }
 
-/* question with buttons: keys = Y (Yes), N (No), A (All); Esc = Cancel (27) */
 static int askkey(const char *title, const char *l1, const char *l2, const char *keys)
 {
     const char *lb[4];
@@ -603,8 +613,8 @@ static void status(const char *title, const char *text)
     vbflushq();
 }
 
-static int ibhome;    /* 1 = the cursor starts at the first character */
-static int ibfresh;   /* 1 = the initial text is erased when typing (except backslash) */
+static int ibhome;
+static int ibfresh;
 
 static int inputbox(const char *title, const char *prompt, char *buf, int max)
 {
@@ -645,7 +655,52 @@ static int inputbox(const char *title, const char *prompt, char *buf, int max)
     }
 }
 
-/* ---------------- paths ---------------- */
+static int inputbox2(const char *title, const char *lab1, char *b1, int m1, const char *lab2, char *b2, int m2)
+{
+    char *bf[2];
+    int mx[2], ln[2], cp[2], fresh[2], f = 0, i, off, c;
+    unsigned k;
+    char *buf;
+    bf[0] = b1; bf[1] = b2; mx[0] = m1; mx[1] = m2;
+    for (i = 0; i < 2; i++) { ln[i] = strlen(bf[i]); cp[i] = 0; fresh[i] = 0; }
+    for (;;) {
+        box(10, 8, 60, 10, A_DLG, title);
+        vputsn(12, 9, A_DLG, lab1, 56);
+        vputsn(12, 12, A_DLG, lab2, 56);
+        for (i = 0; i < 2; i++) {
+            off = cp[i] > 53 ? cp[i] - 53 : 0;
+            vput(12, 10 + i * 3, A_DLG, '[');
+            vputsn(13, 10 + i * 3, A_INP, bf[i] + off, 54);
+            vput(67, 10 + i * 3, A_DLG, ']');
+        }
+        button(23, 15, "  Ok  ", 1);
+        button(39, 15, " Cancel ", 0);
+        off = cp[f] > 53 ? cp[f] - 53 : 0;
+        scur(13 + cp[f] - off, 10 + f * 3);
+        k = getkey();
+        c = k & 0xFF;
+        buf = bf[f];
+        if (k == K_LEFT) { if (cp[f]) cp[f]--; }
+        else if (k == K_RIGHT) { if (cp[f] < ln[f]) cp[f]++; }
+        else if (k == K_HOME) cp[f] = 0;
+        else if (k == K_END) cp[f] = ln[f];
+        else if (k == K_UP || k == K_DOWN || c == 9) f ^= 1;
+        else if (k == K_DEL) {
+            if (cp[f] < ln[f]) { memmove(buf + cp[f], buf + cp[f] + 1, ln[f] - cp[f]); ln[f]--; }
+        }
+        else if (c == 13) return 1;
+        else if (c == 27) return 0;
+        else if (c == 8) {
+            if (cp[f]) { memmove(buf + cp[f] - 1, buf + cp[f], ln[f] - cp[f] + 1); cp[f]--; ln[f]--; }
+        }
+        else if (c >= 32 && ln[f] < mx[f]) {
+            memmove(buf + cp[f] + 1, buf + cp[f], ln[f] - cp[f] + 1);
+            buf[cp[f]++] = (char)c;
+            ln[f]++;
+        }
+    }
+}
+
 static void mkpath(char *o, const char *dir, const char *name)
 {
     int l;
@@ -655,7 +710,6 @@ static void mkpath(char *o, const char *dir, const char *name)
     strcat(o, name);
 }
 
-/* absolute path from base */
 static void absp(char *o, const char *base, const char *in)
 {
     int l;
@@ -704,7 +758,6 @@ static int isexec(const char *n)
     return !stricmp(e, ".EXE") || !stricmp(e, ".COM") || !stricmp(e, ".BAT");
 }
 
-/* wildcards * and ? */
 static int wmatch(const char *p, const char *s)
 {
     for (;;) {
@@ -721,13 +774,12 @@ static int wmatch(const char *p, const char *s)
     }
 }
 
-/* mask with several parts: "*.TXT *.DOC" or "*.TXT,*.DOC" */
 static int maskmatch(const char *mask, const char *name)
 {
     char one[41], nm[14];
     int i;
     strcpy(nm, name);
-    if (!strchr(nm, '.')) strcat(nm, ".");   /* "*.*" matches names without a dot */
+    if (!strchr(nm, '.')) strcat(nm, ".");
     while (*mask) {
         while (*mask == ' ' || *mask == ',' || *mask == ';') mask++;
         i = 0;
@@ -738,8 +790,10 @@ static int maskmatch(const char *mask, const char *name)
     return 0;
 }
 
-/* ---------------- panels ---------------- */
-static int cursort;   /* 0 name, 1 extension, 2 date (newest first), 3 size (biggest first) */
+static int lfn_ok;
+static int cmplfn;
+static unsigned char wfd[320];
+static int cursort;
 
 static int cmpf(const void *a, const void *b)
 {
@@ -761,11 +815,83 @@ static int cmpf(const void *a, const void *b)
             if (x->size != y->size) return y->size > x->size ? 1 : -1;
         }
     }
+    if (cmplfn) return stricmp(x->lfn[0] ? x->lfn : x->name, y->lfn[0] ? y->lfn : y->name);
     return strcmp(x->name, y->name);
 }
 
-/* the list grows by 64, it only uses what is needed */
-static int loaddir(PANEL *p)
+/* Nombres largos: se usa la API de nuestro kernel (INT 21h AH=71h). Se detecta con
+   71A0h; si el kernel no la tiene, NC trabaja solo con nombres cortos 8.3.
+   Las operaciones siempre usan el nombre corto; el largo (23 caracteres) es solo
+   para mostrar y para buscar. */
+static int lfn_detect(void)
+{
+    union REGS r;
+    struct SREGS sr;
+    static char root[] = "C:\\";
+    static char fsn[16];
+    segread(&sr);
+    r.x.ax = 0x71A0;
+    r.x.bx = 0;
+    r.x.cx = 16;
+    r.x.dx = FP_OFF(root);
+    sr.ds = FP_SEG(root);
+    r.x.di = FP_OFF(fsn);
+    sr.es = FP_SEG(fsn);
+    int86x(0x21, &r, &r, &sr);
+    if (r.x.cflag || r.x.ax == 0x7100) return 0;
+    return (r.x.bx & 0x4000) != 0;
+}
+
+static void lfn_names(PANEL *p)
+{
+    union REGS r;
+    struct SREGS sr;
+    char pat[90];
+    const char *sh, *ln;
+    unsigned h;
+    int j = 0, k, idx;
+    if (!p->n) return;
+    mkpath(pat, p->path, "*.*");
+    segread(&sr);
+    r.x.ax = 0x714E;
+    r.x.cx = ATTR_ALL;
+    r.x.si = 1;
+    r.x.dx = FP_OFF(pat);
+    sr.ds = FP_SEG(pat);
+    r.x.di = FP_OFF(wfd);
+    sr.es = FP_SEG(wfd);
+    int86x(0x21, &r, &r, &sr);
+    if (r.x.cflag) return;
+    h = r.x.ax;
+    for (;;) {
+        ln = (const char *)wfd + 0x2C;
+        sh = (const char *)wfd + 0x130;
+        if (!sh[0]) sh = ln;
+        for (k = 0; k < p->n; k++) {
+            idx = (j + k) % p->n;
+            if (!stricmp(p->f[idx].name, sh)) {
+                if (stricmp(sh, ln)) {
+                    strncpy(p->f[idx].lfn, ln, 23);
+                    p->f[idx].lfn[23] = 0;
+                }
+                j = idx + 1;
+                break;
+            }
+        }
+        r.x.ax = 0x714F;
+        r.x.bx = h;
+        r.x.si = 1;
+        r.x.di = FP_OFF(wfd);
+        sr.es = FP_SEG(wfd);
+        int86x(0x21, &r, &r, &sr);
+        if (r.x.cflag) break;
+    }
+    r.x.ax = 0x71A1;
+    r.x.bx = h;
+    int86x(0x21, &r, &r, &sr);
+}
+
+static int cargar_directorio(PANEL *p)
 {
     struct find_t ft;
     char pat[90];
@@ -788,6 +914,7 @@ static int loaddir(PANEL *p)
             }
             e = &p->f[p->n++];
             strcpy(e->name, ft.name);
+            e->lfn[0] = 0;
             if (!(ft.attrib & _A_SUBDIR)) strlwr(e->name);
             e->attr = ft.attrib;
             e->sel = 0;
@@ -797,21 +924,24 @@ static int loaddir(PANEL *p)
         }
         rc = _dos_findnext(&ft);
     }
+    if (p->brief == 2 && lfn_ok) lfn_names(p);
     cursort = p->sort;
-    if (p->n > 1) qsort(p->f, p->n, sizeof(FENT), cmpf);
+    cmplfn = p->brief == 2;
+    if (p->n > 1 && p->sort != 4) qsort(p->f, p->n, sizeof(FENT), cmpf);
     return 0;
 }
 
 static void fixtop(PANEL *p);
 static void findcur(PANEL *p, const char *nm);
 
-static void resort(PANEL *p)
+static void reordenar(PANEL *p)
 {
     char nm[13];
     nm[0] = 0;
     if (p->n) strcpy(nm, p->f[p->cur].name);
     cursort = p->sort;
-    if (p->n > 1) qsort(p->f, p->n, sizeof(FENT), cmpf);
+    cmplfn = p->brief == 2;
+    if (p->n > 1 && p->sort != 4) qsort(p->f, p->n, sizeof(FENT), cmpf);
     findcur(p, nm);
 }
 
@@ -819,7 +949,7 @@ static void fixtop(PANEL *p)
 {
     if (p->cur >= p->n) p->cur = p->n - 1;
     if (p->cur < 0) p->cur = 0;
-    if (p->brief) {
+    if (p->brief == 1) {
         if (p->cur < p->top) p->top = p->cur / BROWS * BROWS;
         if (p->cur >= p->top + 3 * BROWS) p->top = (p->cur / BROWS - 2) * BROWS;
         if (p->top < 0) p->top = 0;
@@ -846,7 +976,6 @@ static void recount(PANEL *p)
     for (i = 0; i < p->n; i++) if (p->f[i].sel) p->nsel++;
 }
 
-/* removes the last component; returns the removed name in nm */
 static void stripdir(char *path, char *nm)
 {
     char *s = strrchr(path, '\\');
@@ -856,13 +985,13 @@ static void stripdir(char *path, char *nm)
     if (s - path == 2) s[1] = 0; else *s = 0;
 }
 
-static void refresh(int i)
+static void recargar(int i)
 {
-    PANEL *p = &pan[i];
+    PANEL *p = &paneles[i];
     char nm[13];
     nm[0] = 0;
     if (p->n) strcpy(nm, p->f[p->cur].name);
-    while (loaddir(p)) {
+    while (cargar_directorio(p)) {
         if (strlen(p->path) <= 3) { p->n = 0; break; }
         stripdir(p->path, NULL);
     }
@@ -874,9 +1003,9 @@ static int chpanel(PANEL *p, const char *np, const char *sel)
     char old[80];
     strcpy(old, p->path);
     strcpy(p->path, np);
-    if (loaddir(p)) {
+    if (cargar_directorio(p)) {
         strcpy(p->path, old);
-        loaddir(p);
+        cargar_directorio(p);
         fixtop(p);
         msgbox("Error", "Cannot read directory");
         return -1;
@@ -888,7 +1017,7 @@ static int chpanel(PANEL *p, const char *np, const char *sel)
 
 static void cdpanel(int i, const char *arg)
 {
-    PANEL *p = &pan[i];
+    PANEL *p = &paneles[i];
     char np[90];
     setcwd(p->path);
     if (arg[0] && arg[1] == ':') {
@@ -900,15 +1029,32 @@ static void cdpanel(int i, const char *arg)
     chpanel(p, np, NULL);
 }
 
-static void drawrow(PANEL *p, int i, int r)
+static void dibujar_fila(PANEL *p, int i, int r)
 {
     FENT *e;
     int k, a;
     char b[90], nm[13], sz[16];
         k = p->top + r;
+        if (p->brief == 2) {
+            if (k < p->n) {
+                e = &p->f[k];
+                if (!strcmp(e->name, "..")) strcpy(sz, "  UP-DIR");
+                else if (e->attr & _A_SUBDIR) strcpy(sz, "   <DIR>");
+                else if (e->size < 100000000L) fmt(sz, "%9ld", e->size);
+                else fmt(sz, "%7ldK", e->size >> 10);
+                fmt(b, "%-28.28s%c%9s", e->lfn[0] ? e->lfn : e->name, 0xB3, sz);
+                a = e->sel ? A_SEL : ((e->attr & _A_SUBDIR) ? A_DIR : A_NORM);
+                if (i == activo && k == p->cur) a = e->sel ? A_SELCUR : A_CUR;
+            } else {
+                fmt(b, "%28s%c%9s", "", 0xB3, "");
+                a = A_NORM;
+            }
+            vputsn(p->x + 1, PY + 2 + r, a, b, 38);
+            return;
+        }
         if (k < p->n) {
             e = &p->f[k];
-            /* 8.3 name in 12 columns */
+
             memset(nm, ' ', 12); nm[12] = 0;
             if (e->name[0] == '.') memcpy(nm, e->name, strlen(e->name));
             else {
@@ -924,7 +1070,7 @@ static void drawrow(PANEL *p, int i, int r)
                 e->date & 31, (e->date >> 5) & 15, ((e->date >> 9) + 80) % 100, 0xB3,
                 e->tim >> 11, (e->tim >> 5) & 63);
             a = e->sel ? A_SEL : ((e->attr & _A_SUBDIR) ? A_DIR : A_NORM);
-            if (i == act && k == p->cur) a = e->sel ? A_SELCUR : A_CUR;
+            if (i == activo && k == p->cur) a = e->sel ? A_SELCUR : A_CUR;
         } else {
             fmt(b, "%12s%c%10s%c%8s%c%5s", "", 0xB3, "", 0xB3, "", 0xB3, "");
             a = A_NORM;
@@ -947,7 +1093,11 @@ static void drawinfo(PANEL *p)
         vputsn(x + 1 + (38 - k) / 2, r, A_SEL, b, k);
     } else if (p->n) {
         e = &p->f[p->cur];
-        if (p->brief) {
+        if (p->brief == 2) {
+            if (e->attr & _A_SUBDIR) fmt(b, "%-23.23s <DIR>", e->lfn[0] ? e->lfn : e->name);
+            else fmt(b, "%-23.23s %ld", e->lfn[0] ? e->lfn : e->name, e->size);
+        }
+        else if (p->brief == 1) {
             if (e->attr & _A_SUBDIR) fmt(b, "%-12s %10s %02u-%02u-%02u %02u:%02u", e->name, "<DIR>",
                 e->date & 31, (e->date >> 5) & 15, ((e->date >> 9) + 80) % 100, e->tim >> 11, (e->tim >> 5) & 63);
             else fmt(b, "%-12s %10ld %02u-%02u-%02u %02u:%02u", e->name, e->size,
@@ -959,9 +1109,9 @@ static void drawinfo(PANEL *p)
     } else vputsn(x + 1, r, A_NORM, "", 38);
 }
 
-static void drawpanel(int i)
+static void dibujar_panel(int i)
 {
-    PANEL *p = &pan[i];
+    PANEL *p = &paneles[i];
     FENT *e;
     int x = p->x, r, k, a;
     char b[90], nm[13], sz[16];
@@ -973,15 +1123,18 @@ static void drawpanel(int i)
     t = p->path;
     if (k > 34) { t += k - 34; k = 34; }
     fmt(b, " %s ", t);
-    vputsn(x + (40 - (k + 2)) / 2, PY, i == act ? A_CUR : A_BORD, b, k + 2);
+    vputsn(x + (40 - (k + 2)) / 2, PY, i == activo ? A_CUR : A_BORD, b, k + 2);
     for (r = PY + 1; r < PY + PROWS + 4; r++) { vput(x, r, A_BORD, 0xBA); vput(x + 39, r, A_BORD, 0xBA); }
 
-    if (!p->brief) {
-        fmt(b, "   Name     %c  Bytes   %c  Date   %cTime ", 0xB3, 0xB3, 0xB3);
+    if (p->brief == 0) {
+        fmt(b, "   Name     %c  Bytes   %c  Date  %c Time", 0xB3, 0xB3, 0xB3);
+        vputsn(x + 1, PY + 1, A_HEAD, b, 38);
+    } else if (p->brief == 2) {
+        fmt(b, "%-28s%c%9s", " Long name", 0xB3, "  Bytes");
         vputsn(x + 1, PY + 1, A_HEAD, b, 38);
     }
 
-    for (r = 0; r < BROWS && p->brief; r++) {
+    for (r = 0; r < BROWS && p->brief == 1; r++) {
         int cl;
         for (cl = 0; cl < 3; cl++) {
             k = p->top + cl * BROWS + r;
@@ -996,17 +1149,18 @@ static void drawpanel(int i)
                     if (*s2 == '.') { s2++; j = 9; while (*s2 && j < 12) nm[j++] = *s2++; }
                 }
                 a = e->sel ? A_SEL : ((e->attr & _A_SUBDIR) ? A_DIR : A_NORM);
-                if (i == act && k == p->cur) a = e->sel ? A_SELCUR : A_CUR;
+                if (i == activo && k == p->cur) a = e->sel ? A_SELCUR : A_CUR;
             } else { memset(nm, ' ', 12); nm[12] = 0; a = A_NORM; }
             vputsn(x + 1 + cl * 13, PY + 1 + r, a, nm, 12);
             if (cl < 2) vput(x + 13 + cl * 13, PY + 1 + r, A_NORM, 0xB3);
         }
     }
-    for (r = 0; r < PROWS && !p->brief; r++) drawrow(p, i, r);
+    for (r = 0; r < PROWS && p->brief != 1; r++) dibujar_fila(p, i, r);
 
     r = PY + 2 + PROWS;
     vput(x, r, A_BORD, 0xC7); hline(x + 1, r, 38, A_BORD, 0xC4); vput(x + 39, r, A_BORD, 0xB6);
-    if (p->brief) { vput(x + 13, r, A_BORD, 0xC1); vput(x + 26, r, A_BORD, 0xC1); }
+    if (p->brief == 1) { vput(x + 13, r, A_BORD, 0xC1); vput(x + 26, r, A_BORD, 0xC1); }
+    else if (p->brief == 2) { vput(x + 29, r, A_BORD, 0xC1); }
     else { vput(x + 13, r, A_BORD, 0xC1); vput(x + 24, r, A_BORD, 0xC1); vput(x + 33, r, A_BORD, 0xC1); }
     r++;
 
@@ -1016,17 +1170,16 @@ static void drawpanel(int i)
     vput(x, r, A_BORD, 0xC8); hline(x + 1, r, 38, A_BORD, 0xCD); vput(x + 39, r, A_BORD, 0xBC);
 }
 
-/* fast drawing when moving the cursor: only 2 lines change, or 1 scrolls */
 static int dtop[2], dcur[2];
 static int needfull = 1, moved;
 
 static void fastdraw(void)
 {
-    PANEL *p = &pan[act];
-    int i = act, d = p->top - dtop[i], r, x = p->x + 1;
+    PANEL *p = &paneles[activo];
+    int i = activo, d = p->top - dtop[i], r, x = p->x + 1;
     int rows[3], nr = 0, j;
 
-    if (p->brief || d > 1 || d < -1) drawpanel(i);
+    if (p->brief == 1 || d > 1 || d < -1) dibujar_panel(i);
     else {
         if (d == 1) {
             for (r = 0; r < PROWS - 1; r++)
@@ -1040,7 +1193,7 @@ static void fastdraw(void)
         rows[nr++] = dcur[i] - p->top;
         rows[nr++] = p->cur - p->top;
         for (j = 0; j < nr; j++)
-            if (rows[j] >= 0 && rows[j] < PROWS) drawrow(p, i, rows[j]);
+            if (rows[j] >= 0 && rows[j] < PROWS) dibujar_fila(p, i, rows[j]);
         drawinfo(p);
         vdirty = 1;
     }
@@ -1049,8 +1202,8 @@ static void fastdraw(void)
 
 static void markdrawn(void)
 {
-    dtop[0] = pan[0].top; dcur[0] = pan[0].cur;
-    dtop[1] = pan[1].top; dcur[1] = pan[1].cur;
+    dtop[0] = paneles[0].top; dcur[0] = paneles[0].cur;
+    dtop[1] = paneles[1].top; dcur[1] = paneles[1].cur;
     needfull = 0; moved = 0;
 }
 
@@ -1058,46 +1211,49 @@ static void drawcmd(void)
 {
     char b[220];
     int l, o;
-    l = fmt(b, "%s>%s", pan[act].path, cmd);
+    l = fmt(b, "%s>%s", paneles[activo].path, cmd);
     o = l > 79 ? l - 79 : 0;
     vputsn(0, 23, A_CMD, b + o, 80);
     scur(l - o, 23);
 }
 
-/* ---------------- top menu and clock ---------------- */
-#define NMENU 6
-static const char *mtitle[NMENU] = { "Left", "Files", "Commands", "Options", "Utils", "Right" };
-static const int mpos[NMENU] = { 2, 10, 19, 31, 42, 51 };
+#define NMENU 7
+static const char *mtitle[NMENU] = { "Left", "Files", "Disk", "Commands", "Utils", "Options", "Right" };
+static const int mpos[NMENU] = { 2, 10, 19, 27, 39, 48, 59 };
 
 static void drawclock(int force)
 {
     struct dostime_t t;
     char b[8];
+    if (!mostrar_reloj) {
+        if (force) vputsn(74, 0, A_KEYL, "      ", 6);
+        return;
+    }
     _dos_gettime(&t);
     if (!force && t.minute == lastmin) return;
     lastmin = t.minute;
     fmt(b, "%2d:%02d", t.hour, t.minute);
-    vputsn(74, 0, A_KEYL, b, 6);
+    vputsn(74, 0, A_CLOCK, b, 6);
 }
 
 static void drawmenu(void)
 {
     int i;
-    vputsn(0, 0, A_KEYL, "  Left    Files    Commands    Options    Utils    Right", 74);
+    vputsn(0, 0, A_KEYL, "  Left    Files    Disk    Commands    Utils    Options    Right", 74);
     for (i = 0; i < NMENU; i++) vput(mpos[i], 0, A_HOT, mtitle[i][0]);
     drawclock(1);
 }
 
 static void drawall(void)
 {
+    if (cscheme == 1 && !mono) { col[A_DLG] = 0x70; col[A_YEL] = 0x7E; col[A_BTN] = 0x3E; col[A_BTNH] = 0x30; col[A_ERSH] = 0x40; }
     drawmenu();
-    drawpanel(0);
-    drawpanel(1);
+    dibujar_panel(0);
+    dibujar_panel(1);
     drawcmd();
-    drawkeys(mainkeys);
+    dibujar_teclas(mainkeys);
 }
 
-/* ---------------- selection ---------------- */
 static void selmask(PANEL *p, const char *mask, int on)
 {
     int i;
@@ -1108,7 +1264,6 @@ static void selmask(PANEL *p, const char *mask, int on)
     recount(p);
 }
 
-/* dirs=1: selects only directories; dirs=0: selects only files */
 static void selonly(PANEL *p, int dirs)
 {
     int i, d;
@@ -1123,9 +1278,8 @@ static void selonly(PANEL *p, int dirs)
 static void doselect(int on)
 {
     if (!inputbox(on ? "Select" : "Unselect", "Mask (e.g. *.* *.TXT):", selm, 40)) return;
-    if (selm[0]) selmask(&pan[act], selm, on);
+    if (selm[0]) selmask(&paneles[activo], selm, on);
 }
-
 
 static void invertsel(PANEL *p)
 {
@@ -1137,12 +1291,11 @@ static void invertsel(PANEL *p)
     recount(p);
 }
 
-/* change the attributes of the current file or of the selected ones */
 static void doattr(void)
 {
     static const unsigned fl[4] = { _A_RDONLY, _A_ARCH, _A_HIDDEN, _A_SYSTEM };
     static const char *nmz[4] = { "Read-only", "Archive", "Hidden", "System" };
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     FENT *e;
     unsigned at = 0, na, old;
     int on[4], f = 0, i, nf = 0, ok = 0;
@@ -1195,10 +1348,9 @@ static void doattr(void)
         if (e->attr & _A_SUBDIR) old &= ~(unsigned)_A_SUBDIR;
         _dos_setfileattr(path, old);
     }
-    refresh(act);
+    recargar(activo);
 }
 
-/* F3 on a directory: total size, how many files and attributes */
 static void dirinfo(PANEL *p, FENT *e)
 {
     static const unsigned fl[4] = { _A_RDONLY, _A_ARCH, _A_HIDDEN, _A_SYSTEM };
@@ -1290,24 +1442,26 @@ static void dirinfo(PANEL *p, FENT *e)
                 rc = _dos_findnext(&ft);
             }
         }
-        refresh(act);
+        recargar(activo);
     }
     free(q);
 }
 
-/* ---------------- state (in the RAM of NC.COM) ---------------- */
 static void savestate(void)
 {
     int i;
     memset(&st, 0, sizeof st);
     for (i = 0; i < 2; i++) {
-        strcpy(st.path[i], pan[i].path);
-        if (pan[i].n) strcpy(st.cur[i], pan[i].f[pan[i].cur].name);
-        st.top[i] = pan[i].top;
-        st.brief[i] = pan[i].brief;
-        st.sort[i] = pan[i].sort;
+        strcpy(st.path[i], paneles[i].path);
+        if (paneles[i].n) strcpy(st.cur[i], paneles[i].f[paneles[i].cur].name);
+        st.top[i] = paneles[i].top;
+        st.brief[i] = paneles[i].brief;
+        st.sort[i] = paneles[i].sort;
     }
-    st.act = act;
+    st.activo = activo;
+    st.scheme = cscheme;
+    st.clock = mostrar_reloj;
+    st.confx = confirmar_salida;
     _fmemcpy(&lsh->u.s, &st, sizeof st);
     lsh->have = 1;
 }
@@ -1326,7 +1480,6 @@ static unsigned hexval(const char *s)
     return v;
 }
 
-/* looks for /L:SSSS:OOOO in the parameters */
 static void findloader(int argc, char **argv)
 {
     int i;
@@ -1338,13 +1491,11 @@ static void findloader(int argc, char **argv)
     }
 }
 
-/* ---------------- run ---------------- */
-/* direct=1: c is an .EXE/.COM of the panel directory, it is run without COMMAND */
 static int quiet;
 
 static void runcmd(const char *c, int direct)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     char b[260];
     const char *cs;
     int l;
@@ -1369,7 +1520,7 @@ static void runcmd(const char *c, int direct)
     }
     setcwd(p->path);
     if (!quiet) {
-        showusr();
+        mostrar_pantalla_usuario();
         cshape(1);
         if (ucx) dputs("\r\n");
         dputs(p->path);
@@ -1386,16 +1537,10 @@ static void runcmd(const char *c, int direct)
     saveusr();
     vbstart();
     cshape(1);
-    refresh(0);
-    refresh(1);
+    recargar(0);
+    recargar(1);
 }
 
-/* ---------------- NC.EXT: associated extensions (Enter) ----------------
- * A text file NC.EXT next to NC.EXE. One line per extension:
- *     hoj=%dcells.exe %f
- * %f = file, %d = NC directory (with \ at the end), %x = 286 or 86
- * Lines that start with # or ; are comments.
- */
 static char extdir[80];
 static char extbuf[1024];
 
@@ -1446,7 +1591,6 @@ static int extlookup(const char *name, char *out)
     return 0;
 }
 
-/* ---------------- NC.INI: mode and sort order of each panel ---------------- */
 static void saveini(void)
 {
     char path[100], b[80];
@@ -1454,7 +1598,7 @@ static void saveini(void)
     fmt(path, "%sNC.INI", extdir);
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IREAD | S_IWRITE);
     if (fd < 0) return;
-    l = fmt(b, "B0=%d\r\nB1=%d\r\nS0=%d\r\nS1=%d\r\n", pan[0].brief, pan[1].brief, pan[0].sort, pan[1].sort);
+    l = fmt(b, "B0=%d\r\nB1=%d\r\nS0=%d\r\nS1=%d\r\nC=%d\r\nK=%d\r\nX=%d\r\n", paneles[0].brief, paneles[1].brief, paneles[0].sort, paneles[1].sort, cscheme, mostrar_reloj, confirmar_salida);
     write(fd, b, l);
     close(fd);
 }
@@ -1473,16 +1617,44 @@ static void loadini(void)
     for (p = extbuf; *p; p++) {
         if ((p == extbuf || p[-1] == '\n') && (p[0] == 'B' || p[0] == 'S') && (p[1] == '0' || p[1] == '1') && p[2] == '=') {
             v = atoi(p + 3);
-            if (p[0] == 'B') pan[p[1] - '0'].brief = v != 0;
-            else pan[p[1] - '0'].sort = v & 3;
+            if (p[0] == 'B') paneles[p[1] - '0'].brief = v < 0 || v > 2 ? 0 : v;
+            else paneles[p[1] - '0'].sort = v < 0 || v > 4 ? 0 : v;
+        }
+        if ((p == extbuf || p[-1] == '\n') && p[1] == '=') {
+            if (p[0] == 'C') { v = atoi(p + 2); cscheme = v < 0 || v > 2 ? 0 : v; }
+            else if (p[0] == 'K') mostrar_reloj = atoi(p + 2) != 0;
+            else if (p[0] == 'X') confirmar_salida = atoi(p + 2) != 0;
         }
     }
+    col = mono ? colm : (cscheme == 1 ? colc2 : (cscheme == 2 ? colm : colc));
+}
+
+static void panelmode(int side, int mode)
+{
+    PANEL *p = &paneles[side];
+    if (mode == 2 && !lfn_ok) mode = 0;
+    p->brief = mode;
+    recargar(side);
+    fixtop(p);
+    saveini();
+}
+
+static void nextmode(int side)
+{
+    PANEL *p = &paneles[side];
+    p->brief++;
+    if (p->brief == 2 && !lfn_ok) p->brief = 0;
+    if (p->brief > 2) p->brief = 0;
+    if (p->brief == 2 || p->brief == 0) recargar(side);
+    fixtop(p);
+    saveini();
 }
 
 static void quit(void)
 {
-    setcwd(pan[act].path);
-    showusr();
+    if (confirmar_salida && !confirm("Quit", "Quit Noname Commander ?")) return;
+    setcwd(paneles[activo].path);
+    mostrar_pantalla_usuario();
     cshape(1);
     exit(0);
 }
@@ -1492,20 +1664,16 @@ static void execline(char *c)
     char *a;
     while (*c == ' ') c++;
     if (!*c) return;
-    if (c[1] == ':' && c[2] == 0) cdpanel(act, c);
+    if (c[1] == ':' && c[2] == 0) cdpanel(activo, c);
     else if (toupper(c[0]) == 'C' && toupper(c[1]) == 'D' &&
              (c[2] == ' ' || c[2] == '\\' || c[2] == '.' || c[2] == 0)) {
         a = c + 2;
         while (*a == ' ') a++;
-        if (*a) cdpanel(act, a);
+        if (*a) cdpanel(activo, a);
     } else runcmd(c, 0);
     cmd[0] = 0; cmdlen = 0;
 }
 
-/* ---------------- file operations ----------------
- * The paths are in sp (source) and dp (destination), globals,
- * so the recursion uses very little stack.
- */
 static int getiob(void)
 {
     iobsz = 16384;
@@ -1537,6 +1705,32 @@ static int overwrite(void)
     return 1;
 }
 
+static unsigned parsedate(const char *p);
+static unsigned long parsenum(const char *p);
+static int srcnewer(void);
+static int filt_pass(const char *path);
+typedef struct {
+    int type, x, y, w, max, ret, fresh;
+    int *val;
+    char *buf;
+    const char *label;
+} FITEM;
+
+typedef struct {
+    char inc[41], exc[41], da[12], db[12], sa[12], sb[12];
+    int at[6];
+} CFILT;
+
+static CFILT cfl = { "", "", "", "", "", "", { 1, 1, 1, 1, 1, 1 } };
+static CFILT cflempty = { "", "", "", "", "", "", { 1, 1, 1, 1, 1, 1 } };
+static unsigned cf_da, cf_db;
+static unsigned long cf_sa, cf_sb;
+static int cf_active;
+static int cpsub = 1, cpnewer, cpfilt, cpspace;
+static int opt_sub = 1, opt_newer, opt_filt;
+static int formfocus;
+static char cptext[64];
+
 static int copyfile(void)
 {
     char t[100];
@@ -1544,6 +1738,7 @@ static int copyfile(void)
     unsigned dt, tm;
 
     if (!stricmp(sp, dp)) { msgbox("Error", "Source and destination are the same file"); return -1; }
+    if (opt_newer && exists(dp) && !srcnewer()) return 0;
     k = overwrite();
     if (k < 0) return -1;
     if (k == 0) return 0;
@@ -1580,7 +1775,11 @@ static int copyitem(unsigned attr)
     unsigned rc;
     int ls, ld, r = 0;
 
-    if (!(attr & _A_SUBDIR)) return copyfile();
+    if (!(attr & _A_SUBDIR)) {
+        if (opt_filt && !filt_pass(sp)) return 0;
+        return copyfile();
+    }
+    if (opt_filt && !cfl.at[2]) return 0;
 
     ls = strlen(sp);
     ld = strlen(dp);
@@ -1595,7 +1794,7 @@ static int copyitem(unsigned attr)
     dp[ld] = '\\';
     rc = _dos_findfirst(sp, ATTR_ALL, &ft);
     while (!rc && !abortf) {
-        if (ft.name[0] != '.') {
+        if (ft.name[0] != '.' && (opt_sub || !(ft.attrib & _A_SUBDIR))) {
             strcpy(sp + ls + 1, ft.name);
             strcpy(dp + ld + 1, ft.name);
             r = copyitem(ft.attrib);
@@ -1645,6 +1844,7 @@ static int moveitem(unsigned attr)
 {
     int k;
     if (!stricmp(sp, dp)) return 0;
+    if (opt_newer && !(attr & _A_SUBDIR) && exists(dp) && !srcnewer()) return 0;
     if (toupper(sp[0]) == toupper(dp[0])) {
         if (!(attr & _A_SUBDIR) && exists(dp) && !isdir(dp)) {
             k = overwrite();
@@ -1659,6 +1859,46 @@ static int moveitem(unsigned attr)
     return delitem(attr);
 }
 
+static int movefilt(unsigned attr)
+{
+    struct find_t ft;
+    unsigned rc;
+    int ls, ld, r = 0;
+
+    if (!(attr & _A_SUBDIR)) {
+        if (opt_filt && !filt_pass(sp)) return 0;
+        return moveitem(attr);
+    }
+    if (opt_filt && !cfl.at[2]) return 0;
+    ls = strlen(sp);
+    ld = strlen(dp);
+    if (!strnicmp(dp, sp, ls) && (dp[ls] == '\\' || dp[ls] == 0)) {
+        msgbox("Error", "Cannot move a directory into itself");
+        return -1;
+    }
+    if (ls + 14 >= PMAX || ld + 14 >= PMAX) { msgbox("Error", "Path too long"); return -1; }
+    mkdir(dp);
+    if (!isdir(dp)) { msgbox("Error", "Cannot create directory"); return -1; }
+    strcpy(sp + ls, "\\*.*");
+    dp[ld] = '\\';
+    rc = _dos_findfirst(sp, ATTR_ALL, &ft);
+    while (!rc && !abortf) {
+        if (ft.name[0] != '.' && (opt_sub || !(ft.attrib & _A_SUBDIR))) {
+            strcpy(sp + ls + 1, ft.name);
+            strcpy(dp + ld + 1, ft.name);
+            r = movefilt(ft.attrib);
+            if (r) break;
+        }
+        rc = _dos_findnext(&ft);
+    }
+    sp[ls] = 0;
+    dp[ld] = 0;
+    if (r) return r;
+    if (abortf) return -1;
+    rmdir(sp);
+    return 0;
+}
+
 static int countsel(PANEL *p)
 {
     if (p->nsel) return p->nsel;
@@ -1671,7 +1911,6 @@ static int issel(PANEL *p, int i)
     return p->nsel ? p->f[i].sel : i == p->cur;
 }
 
-/* ---------------- split / join files and format ---------------- */
 static unsigned long pickpart(void)
 {
     static const char *nm[5] = { "Floppy 360K", "Floppy 720K", "Floppy 1.2M", "Floppy 1.44M", "Other size (KB)" };
@@ -1712,7 +1951,7 @@ static void stemof(const char *name, char *stem)
 
 static void dosplit(void)
 {
-    PANEL *p = &pan[act], *q = &pan[1 - act];
+    PANEL *p = &paneles[activo], *q = &paneles[1 - activo];
     FENT *e;
     unsigned long psz, left, tot;
     char src[100], dst[100], pn[100], stem[13], tmp[40];
@@ -1759,12 +1998,12 @@ static void dosplit(void)
     }
     close(fi);
     freeiob();
-    refresh(0); refresh(1);
+    recargar(0); recargar(1);
 }
 
 static void dojoin(void)
 {
-    PANEL *p = &pan[act], *q = &pan[1 - act];
+    PANEL *p = &paneles[activo], *q = &paneles[1 - activo];
     FENT *e;
     char dst[100], src[100], stem[13], tmp[40], *x;
     int first, part, fi, fo, n, ok = 1, any = 0;
@@ -1809,76 +2048,312 @@ static void dojoin(void)
     close(fo);
     if (!any) msgbox("Error", "First part not found");
     freeiob();
-    refresh(0); refresh(1);
+    recargar(0); recargar(1);
 }
 
-static void dofmt(void)
+static void setitem(FITEM *t, int type, int x, int y, int w, int ret, int *val, char *buf, const char *label)
 {
-    static const char *cn[4] = { "360K", "720K", "1.2M", "1.44M" };
-    static const char *cf[4] = { "360", "720", "1200", "1440" };
-    int d = 0, c = 3, i;
-    unsigned k;
-    char b[80];
+    t->type = type; t->x = x; t->y = y; t->w = w; t->max = w; t->ret = ret;
+    t->fresh = 0; t->val = val; t->buf = buf; t->label = label;
+}
 
-    cshape(0);
-    for (;;) {
-        box(25, 7, 30, 12, A_DLG, "Format disk");
-        fmt(b, " Drive: %c:   (A / B)", 'A' + d);
-        vputsn(26, 9, A_DLG, b, 28);
-        for (i = 0; i < 4; i++) {
-            fmt(b, " %-24s", cn[i]);
-            vputsn(26, 11 + i, i == c ? A_SELD : A_DLG, b, 28);
-        }
-        k = getkey();
-        if (k == K_ESC) { cshape(1); return; }
-        if (k == K_UP) c = c ? c - 1 : 3;
-        else if (k == K_DOWN) c = (c + 1) & 3;
-        else if (k == K_ENTER) break;
-        else if (toupper(k & 0xFF) == 'A') d = 0;
-        else if (toupper(k & 0xFF) == 'B') d = 1;
-        else if (k == K_LEFT || k == K_RIGHT) d ^= 1;
+static int gat = A_DLG, gyl = A_YEL;
+
+static void grp(int x, int y, int w, int h, const char *title)
+{
+    int i, l, A_DLG = gat;
+    vput(x, y, A_DLG, 0xDA); hline(x + 1, y, w - 2, A_DLG, 0xC4); vput(x + w - 1, y, A_DLG, 0xBF);
+    for (i = 1; i < h - 1; i++) { vput(x, y + i, A_DLG, 0xB3); vput(x + w - 1, y + i, A_DLG, 0xB3); }
+    vput(x, y + h - 1, A_DLG, 0xC0); hline(x + 1, y + h - 1, w - 2, A_DLG, 0xC4); vput(x + w - 1, y + h - 1, A_DLG, 0xD9);
+    l = strlen(title);
+    vput(x + 2, y, A_DLG, ' ');
+    vputsn(x + 3, y, gyl, title, l);
+    vput(x + 3 + l, y, A_DLG, ' ');
+}
+
+/* Motor de formularios: recibe un arreglo de FITEM (campo de texto, casilla,
+   boton, radio) y devuelve el 'ret' del boton que se apreto, o -1 con Esc.
+   'fixed' dibuja lo que no cambia (grupos, etiquetas) antes de los controles. */
+static int runform(int bx, int by, int bw, int bh, const char *title, FITEM *it, int n, void (*fixed)(int, int))
+{
+    int f = formfocus, i, j, off, cp[16], ln[16], def = 0, w;
+    unsigned k, c;
+    FITEM *t;
+    char *b;
+    for (i = 0; i < n; i++) {
+        ln[i] = it[i].type == 0 ? strlen(it[i].buf) : 0;
+        cp[i] = ln[i];
+        if (it[i].type == 2 && !def) def = i;
     }
-    cshape(1);
-    fmt(b, "Everything on %c: will be erased. Continue?", 'A' + d);
-    if (askkey("Format", b, "", "YN") != 'Y') return;
-    fmt(b, "FORMAT %c: /F:%s", 'A' + d, cf[c]);
-    runcmd(b, 0);
+    for (;;) {
+        box(bx, by, bw, bh, A_DLG, title);
+        if (fixed) fixed(bx, by);
+        for (i = 0; i < n; i++) {
+            t = &it[i];
+            if (t->type == 0) {
+                w = t->w;
+                off = cp[i] > w - 1 ? cp[i] - (w - 1) : 0;
+                vput(t->x - 1, t->y, A_DLG, '[');
+                vput(t->x + w, t->y, A_DLG, ']');
+                for (j = 0; j < w; j++)
+                    vput(t->x + j, t->y, ((t->fresh || cscheme == 1) && i == f) ? A_SELD : A_INP, off + j < ln[i] ? t->buf[off + j] : 0xFA);
+            } else if (t->type == 1) {
+                vputsn(t->x, t->y, i == f ? (cscheme == 1 && !mono ? A_SELD : A_BTNF) : A_DLG, *t->val ? "[x]" : "[ ]", 3);
+                vputsn(t->x + 4, t->y, A_DLG, t->label, strlen(t->label));
+            } else if (t->type == 3) {
+                vputsn(t->x, t->y, i == f ? (cscheme == 1 && !mono ? A_SELD : A_BTNF) : A_DLG, *t->val == t->ret ? "(\x07)" : "( )", 3);
+                vputsn(t->x + 4, t->y, A_DLG, t->label, strlen(t->label));
+            } else buttonx(t->x, t->y, t->label, i == f, A_DLG);
+        }
+        t = &it[f];
+        if (t->type == 0) {
+            w = t->w;
+            off = cp[f] > w - 1 ? cp[f] - (w - 1) : 0;
+            cshape(1);
+            scur(t->x + cp[f] - off, t->y);
+        } else cshape(0);
+        k = getkey();
+        c = k & 0xFF;
+        if (k == K_ESC) { cshape(1); formfocus = f; return -1; }
+        if (k == K_TAB || k == K_DOWN) f = (f + 1) % n;
+        else if (k == 0x0F00 || k == K_UP) f = (f + n - 1) % n;
+        else if (k == K_ENTER) {
+            cshape(1);
+            formfocus = f;
+            return it[t->type == 2 ? f : def].ret;
+        }
+        else if (t->type == 0) {
+            b = t->buf;
+            if (t->fresh && c >= 32 && c != '\\') { ln[f] = cp[f] = 0; b[0] = 0; }
+            if (c >= 32 || k == K_LEFT || k == K_RIGHT || k == K_HOME || k == K_END || k == K_DEL || c == 8) t->fresh = 0;
+            if (k == K_LEFT) { if (cp[f]) cp[f]--; }
+            else if (k == K_RIGHT) { if (cp[f] < ln[f]) cp[f]++; }
+            else if (k == K_HOME) cp[f] = 0;
+            else if (k == K_END) cp[f] = ln[f];
+            else if (k == K_DEL) {
+                if (cp[f] < ln[f]) { memmove(b + cp[f], b + cp[f] + 1, ln[f] - cp[f]); ln[f]--; }
+            }
+            else if (c == 8) {
+                if (cp[f]) { memmove(b + cp[f] - 1, b + cp[f], ln[f] - cp[f] + 1); cp[f]--; ln[f]--; }
+            }
+            else if (c >= 32 && ln[f] < t->max) {
+                memmove(b + cp[f] + 1, b + cp[f], ln[f] - cp[f] + 1);
+                b[cp[f]++] = (char)c;
+                ln[f]++;
+            }
+        }
+        else if (t->type == 3) {
+            if (c == ' ') *t->val = t->ret;
+            else if (k == K_LEFT) f = (f + n - 1) % n;
+            else if (k == K_RIGHT) f = (f + 1) % n;
+        }
+        else if (t->type == 1) {
+            if (c == ' ') *t->val ^= 1;
+            else if (k == K_LEFT) f = (f + n - 1) % n;
+            else if (k == K_RIGHT) f = (f + 1) % n;
+        }
+        else {
+            if (k == K_LEFT) f = (f + n - 1) % n;
+            else if (k == K_RIGHT) f = (f + 1) % n;
+        }
+    }
 }
 
-static void docopy(int mv)
+static void filt_fixed(int bx, int by)
 {
-    PANEL *p = &pan[act];
+    grp(bx + 2, by + 2, 66, 4, "File name");
+    vputsn(bx + 4, by + 3, A_DLG, "Include", 7);
+    vputsn(bx + 4, by + 4, A_DLG, "Exclude", 7);
+    grp(bx + 2, by + 6, 32, 4, "File date");
+    vputsn(bx + 4, by + 7, A_DLG, "After", 5);
+    vputsn(bx + 4, by + 8, A_DLG, "Before", 6);
+    grp(bx + 36, by + 6, 32, 4, "File size");
+    vputsn(bx + 38, by + 7, A_DLG, "Above", 5);
+    vputsn(bx + 38, by + 8, A_DLG, "Below", 5);
+    grp(bx + 2, by + 10, 66, 4, "Attribute filters");
+}
+
+static void filtersdlg(void)
+{
+    static const char *an[6] = { "Hidden", "Read only", "Directory", "System", "Archive", "None" };
+    static const int ax[6] = { 5, 23, 41, 5, 23, 41 };
+    CFILT t;
+    FITEM it[15];
+    int r, i, bx = 5, by = 4;
+    unsigned da, db;
+    t = cfl;
+    formfocus = 0;
+    for (;;) {
+        setitem(&it[0], 0, bx + 12, by + 3, 48, 0, NULL, t.inc, NULL); it[0].max = 40;
+        setitem(&it[1], 0, bx + 12, by + 4, 48, 0, NULL, t.exc, NULL); it[1].max = 40;
+        setitem(&it[2], 0, bx + 12, by + 7, 16, 0, NULL, t.da, NULL); it[2].max = 10;
+        setitem(&it[3], 0, bx + 12, by + 8, 16, 0, NULL, t.db, NULL); it[3].max = 10;
+        setitem(&it[4], 0, bx + 46, by + 7, 16, 0, NULL, t.sa, NULL); it[4].max = 10;
+        setitem(&it[5], 0, bx + 46, by + 8, 16, 0, NULL, t.sb, NULL); it[5].max = 10;
+        for (i = 0; i < 6; i++)
+            setitem(&it[6 + i], 1, bx + ax[i], by + 11 + i / 3, 0, 0, &t.at[i], NULL, an[i]);
+        setitem(&it[12], 2, bx + 17, by + 14, 0, 1, NULL, NULL, "  Ok  ");
+        setitem(&it[13], 2, bx + 29, by + 14, 0, 3, NULL, NULL, "  Clear  ");
+        setitem(&it[14], 2, bx + 43, by + 14, 0, 0, NULL, NULL, "  Cancel  ");
+        r = runform(bx, by, 70, 17, "Operations Filters", it, 15, filt_fixed);
+        if (r == 1) {
+            da = t.da[0] ? parsedate(t.da) : 0;
+            db = t.db[0] ? parsedate(t.db) : 0;
+            if ((t.da[0] && !da) || (t.db[0] && !db)) { msgbox("Error", "Date must be dd/mm/yy"); continue; }
+            cfl = t;
+            cf_da = da; cf_db = db;
+            cf_sa = parsenum(t.sa); cf_sb = parsenum(t.sb);
+            cf_active = t.inc[0] || t.exc[0] || da || db || cf_sa || cf_sb;
+            for (i = 0; i < 6; i++) if (!t.at[i]) cf_active = 1;
+            cpfilt = 1;
+            return;
+        }
+        if (r == 3) { t = cflempty; continue; }
+        return;
+    }
+}
+
+/* Filtros de la ventana Filters: un archivo pasa si cumple todos los que estan
+   activos (mascaras, fechas, tamano). Para los atributos alcanza con que se
+   cumpla uno de los marcados; None sirve para archivos sin H, R, S ni A. */
+static int filt_pass(const char *path)
+{
+    struct find_t ft;
+    unsigned a;
+    if (!cf_active) return 1;
+    if (_dos_findfirst(path, ATTR_ALL, &ft)) return 1;
+    if (cfl.inc[0] && !maskmatch(cfl.inc, ft.name)) return 0;
+    if (cfl.exc[0] && maskmatch(cfl.exc, ft.name)) return 0;
+    if (cf_da && ft.wr_date < cf_da) return 0;
+    if (cf_db && ft.wr_date > cf_db) return 0;
+    if (cf_sa && ft.size <= cf_sa) return 0;
+    if (cf_sb && ft.size >= cf_sb) return 0;
+    a = ft.attrib;
+    if ((a & _A_HIDDEN) && cfl.at[0]) return 1;
+    if ((a & _A_RDONLY) && cfl.at[1]) return 1;
+    if ((a & _A_SYSTEM) && cfl.at[3]) return 1;
+    if ((a & _A_ARCH) && cfl.at[4]) return 1;
+    if (!(a & (_A_HIDDEN | _A_RDONLY | _A_SYSTEM | _A_ARCH)) && cfl.at[5]) return 1;
+    return 0;
+}
+
+static int srcnewer(void)
+{
+    struct find_t a, b;
+    unsigned long ta, tb;
+    if (_dos_findfirst(sp, ATTR_ALL, &a) || _dos_findfirst(dp, ATTR_ALL, &b)) return 1;
+    ta = ((unsigned long)a.wr_date << 16) | a.wr_time;
+    tb = ((unsigned long)b.wr_date << 16) | b.wr_time;
+    return ta > tb;
+}
+
+static unsigned long sumbytes, sumclus;
+
+static void sumitem(unsigned attr, unsigned long size)
+{
+    struct find_t ft;
+    unsigned rc;
+    int ls;
+    if (!(attr & _A_SUBDIR)) {
+        if (opt_filt && !filt_pass(sp)) return;
+        sumbytes += ((size + sumclus - 1) / sumclus) * sumclus;
+        return;
+    }
+    if (opt_filt && !cfl.at[2]) return;
+    sumbytes += sumclus;
+    ls = strlen(sp);
+    if (ls + 14 >= PMAX) return;
+    strcpy(sp + ls, "\\*.*");
+    rc = _dos_findfirst(sp, ATTR_ALL, &ft);
+    while (!rc) {
+        if (ft.name[0] != '.' && (opt_sub || !(ft.attrib & _A_SUBDIR))) {
+            strcpy(sp + ls + 1, ft.name);
+            sumitem(ft.attrib, ft.size);
+        }
+        rc = _dos_findnext(&ft);
+    }
+    sp[ls] = 0;
+}
+
+static void copy_fixed(int bx, int by)
+{
+    vputsn(bx + 2, by + 1, A_DLG, cptext, 62);
+    vput(bx, by + 3, A_DLG, 0xC7); hline(bx + 1, by + 3, 68, A_DLG, 0xC4); vput(bx + 69, by + 3, A_DLG, 0xB6);
+    vput(bx, by + 6, A_DLG, 0xC7); hline(bx + 1, by + 6, 68, A_DLG, 0xC4); vput(bx + 69, by + 6, A_DLG, 0xB6);
+}
+
+static void hacer_copia(int mv)
+{
+    PANEL *p = &paneles[activo];
     char in[80], dst[90], t[60];
-    int i, cnt, dd, r;
+    int i, cnt, dd, r, bx = 5, by = 7, first = 1;
+    struct diskfree_t df;
+    unsigned long freeb;
+    FITEM it[8];
     FENT *e;
 
     cnt = countsel(p);
     if (!cnt) return;
-    strcpy(in, pan[act ^ 1].path);
-    fmt(t, "%s %d item(s) to:", mv ? "Move" : "Copy", cnt);
-    ibfresh = 1;
-    if (!inputbox(mv ? "Move" : "Copy", t, in, 78) || !in[0]) return;
+    strcpy(in, paneles[activo ^ 1].path);
+    {
+        if (cnt == 1 && !p->nsel) fmt(cptext, "%s \"%.36s\" to", mv ? "Rename or move" : "Copy", p->f[p->cur].name);
+        else fmt(cptext, "%s %d items to", mv ? "Rename or move" : "Copy", cnt);
+        formfocus = 0;
+        for (;;) {
+            setitem(&it[0], 0, bx + 3, by + 2, 63, 0, NULL, in, NULL); it[0].max = 78;
+            it[0].fresh = first;
+            first = 0;
+            setitem(&it[1], 1, bx + 4, by + 4, 0, 0, &cpsub, NULL, "Include subdirectories");
+            setitem(&it[2], 1, bx + 36, by + 4, 0, 0, &cpnewer, NULL, "Copy newer files only");
+            setitem(&it[3], 1, bx + 4, by + 5, 0, 0, &cpfilt, NULL, "Use Filters");
+            setitem(&it[4], 1, bx + 36, by + 5, 0, 0, &cpspace, NULL, "Check target space");
+            setitem(&it[5], 2, bx + (mv ? 8 : 12), by + 7, 0, 1, NULL, NULL, mv ? "  Rename/Move  " : "   Copy   ");
+            setitem(&it[6], 2, bx + 29, by + 7, 0, 2, NULL, NULL, "  Filters  ");
+            setitem(&it[7], 2, bx + 45, by + 7, 0, 0, NULL, NULL, "  Cancel  ");
+            r = runform(bx, by, 70, 10, mv ? "Rename/Move" : "Copy", it, 8, copy_fixed);
+            if (r == 2) { filtersdlg(); drawall(); formfocus = 6; continue; }
+            break;
+        }
+        if (r != 1 || !in[0]) return;
+        opt_sub = cpsub; opt_newer = cpnewer; opt_filt = cpfilt && cf_active;
+    }
     absp(dst, p->path, in);
     dd = isdir(dst);
     if (!dd && cnt > 1) { msgbox("Error", "Destination must be a directory"); return; }
+    if (cpspace && (!mv || toupper(dst[0]) != toupper(p->path[0])) && !_dos_getdiskfree(toupper(dst[0]) - 'A' + 1, &df)) {
+        sumclus = (unsigned long)df.sectors_per_cluster * df.bytes_per_sector;
+        freeb = (unsigned long)df.avail_clusters * sumclus;
+        sumbytes = 0;
+        for (i = 0; i < p->n; i++) {
+            if (!issel(p, i)) continue;
+            e = &p->f[i];
+            mkpath(sp, p->path, e->name);
+            sumitem(e->attr, e->size);
+        }
+        if (sumbytes > freeb) {
+            fmt(t, "Need %lu KB, free %lu KB", sumbytes >> 10, freeb >> 10);
+            msgbox("Not enough space on target", t);
+            return;
+        }
+    }
     if (getiob()) return;
-    ovall = 0; abortf = 0;
+    ovall = opt_newer; abortf = 0;
     for (i = 0; i < p->n && !abortf; i++) {
         if (!issel(p, i)) continue;
         e = &p->f[i];
         mkpath(sp, p->path, e->name);
         if (dd) mkpath(dp, dst, e->name); else strcpy(dp, dst);
-        r = mv ? moveitem(e->attr) : copyitem(e->attr);
+        r = mv ? ((opt_filt || !opt_sub) ? movefilt(e->attr) : moveitem(e->attr)) : copyitem(e->attr);
         if (r) break;
     }
     freeiob();
-    refresh(0);
-    refresh(1);
+    recargar(0);
+    recargar(1);
 }
 
-static void dodelete(void)
+static void hacer_borrado(void)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     char t[60];
     int i, cnt;
 
@@ -1893,32 +2368,81 @@ static void dodelete(void)
         mkpath(sp, p->path, p->f[i].name);
         if (delitem(p->f[i].attr)) break;
     }
-    refresh(0);
-    refresh(1);
+    recargar(0);
+    recargar(1);
+}
+
+static int shortname_valid(const char *s)
+{
+    int n = 0, e = 0, dot = 0;
+    for (; *s; s++) {
+        if (*s == '.') {
+            if (dot || n == 0) return 0;
+            dot = 1;
+            continue;
+        }
+        if (strchr("\\/:*?\"<>| +,;=[]", *s) || (unsigned char)*s < 33) return 0;
+        if (dot) e++; else n++;
+    }
+    return n <= 8 && e <= 3;
+}
+
+static int shortname_set(const char *path, const char *in)
+{
+    union REGS r;
+    struct SREGS sr;
+    char nw[16], pa[90];
+    int i;
+    for (i = 0; in[i]; i++) nw[i] = toupper((unsigned char)in[i]);
+    nw[i] = 0;
+    strcpy(pa, path);
+    segread(&sr);
+    r.x.ax = 0x71FE;
+    r.x.cx = 0;
+    r.x.dx = FP_OFF(pa);
+    sr.ds = FP_SEG(pa);
+    r.x.di = FP_OFF(nw);
+    sr.es = FP_SEG(nw);
+    int86x(0x21, &r, &r, &sr);
+    return r.x.cflag;
 }
 
 static void dorename(void)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     FENT *e = p->n ? &p->f[p->cur] : NULL;
-    char in[80], s1[90], d[90], nm[13];
+    char in[80], sh[16], s1[90], d[90], nm[13];
     if (!e || !strcmp(e->name, "..")) return;
-    strcpy(in, e->name);
-    ibhome = 1;
-    if (!inputbox("Rename", "New name:", in, 78) || !in[0] || !strcmp(in, e->name)) return;
+    strcpy(in, e->lfn[0] ? e->lfn : e->name);
+    strcpy(sh, e->name);
+    if (lfn_ok) {
+        if (!inputbox2("Rename", "Long or 8.3 name:", in, 78, "Short name only (8.3):", sh, 12)) return;
+    } else {
+        ibhome = 1;
+        if (!inputbox("Rename", "New name:", in, 78)) return;
+    }
     mkpath(s1, p->path, e->name);
-    absp(d, p->path, in);
-    if (exists(d)) { msgbox("Error", "That name already exists"); return; }
-    if (rename(s1, d)) { msgbox("Error", "Cannot rename"); return; }
-    refresh(0);
-    refresh(1);
-    stripdir(d, nm);
+    strcpy(nm, e->name);
+    strcpy(d, s1);
+    if (in[0] && strcmp(in, e->lfn[0] ? e->lfn : e->name)) {
+        absp(d, p->path, in);
+        if (exists(d)) { msgbox("Error", "That name already exists"); return; }
+        if (rename(s1, d)) { msgbox("Error", "Cannot rename"); return; }
+        stripdir(d, nm);
+    }
+    if (lfn_ok && sh[0] && strcmp(sh, e->name)) {
+        if (!shortname_valid(sh)) msgbox("Error", "Not a valid 8.3 name");
+        else if (shortname_set(d, sh)) msgbox("Error", "Cannot change the short name");
+        else { strcpy(nm, sh); strlwr(nm); }
+    }
+    recargar(0);
+    recargar(1);
     findcur(p, nm);
 }
 
 static void domkfile(void)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     char in[80], d[90], nm[13];
     int fd;
     in[0] = 0;
@@ -1928,27 +2452,26 @@ static void domkfile(void)
     fd = open(d, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, S_IREAD | S_IWRITE);
     if (fd < 0) { msgbox("Error", "Cannot create file"); return; }
     close(fd);
-    refresh(0);
-    refresh(1);
+    recargar(0);
+    recargar(1);
     stripdir(d, nm);
     findcur(p, nm);
 }
 
 static void domkdir(void)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     char in[80], d[90], nm[13];
     in[0] = 0;
     if (!inputbox("Create directory", "Name:", in, 78) || !in[0]) return;
     absp(d, p->path, in);
     if (mkdir(d)) { msgbox("Error", "Cannot create directory"); return; }
-    refresh(0);
-    refresh(1);
+    recargar(0);
+    recargar(1);
     stripdir(d, nm);
     findcur(p, nm);
 }
 
-/* list of valid drives, without touching the disks */
 static int listdrives(char *dr)
 {
     union REGS r;
@@ -1976,11 +2499,11 @@ static void dodrive(int i)
 
     n = listdrives(dr);
     if (!n) return;
-    for (j = 0; j < n; j++) if (dr[j] == toupper(pan[i].path[0])) sel = j;
+    for (j = 0; j < n; j++) if (dr[j] == toupper(paneles[i].path[0])) sel = j;
     w = n * 3 + 4;
     if (w < 20) w = 20;
     if (w > 80) w = 80;
-    x = pan[i].x + (40 - w) / 2;
+    x = paneles[i].x + (40 - w) / 2;
     if (x < 0) x = 0;
     if (x + w > 80) x = 80 - w;
     x0 = x + (w - n * 3) / 2;
@@ -2004,23 +2527,17 @@ static void dodrive(int i)
     }
     cshape(1);
     j = dr[sel];
-    /* if the other panel is on that drive, go to its directory */
-    if (toupper(pan[1 - i].path[0]) == j) {
-        chpanel(&pan[i], pan[1 - i].path, NULL);
+
+    if (toupper(paneles[1 - i].path[0]) == j) {
+        chpanel(&paneles[i], paneles[1 - i].path, NULL);
         return;
     }
     a[0] = dr[sel]; a[1] = ':'; a[2] = 0;
     cdpanel(i, a);
 }
 
-/* ---------------- calculator (Ctrl+C) ----------------
- * Operators: + - * / % ( ) & | ^ ~ << >>
- * Numbers: 123  3.5  0x1F  $1F  1Fh  0b1010
- * Fixed point with 1 decimal: values are stored multiplied by 10
- * in a long, with no floating point library (same on XT and 286).
- */
 typedef long cnum_t;
-#define CL(v) ((v) / 10)        /* integer part, for hex / bits */
+#define CL(v) ((v) / 10)
 #define CI(n) ((cnum_t)(n) * 10)
 
 static const char *cp;
@@ -2157,7 +2674,6 @@ static cnum_t cexpr(void)
     for (;;) { cskip(); if (*cp != '|') return v; cp++; v = CI(CL(v) | CL(cxor())); }
 }
 
-/* 0 = ok, 1 = syntax, 2 = division by zero */
 static int ceval(const char *s, cnum_t *out)
 {
     cp = s;
@@ -2170,7 +2686,6 @@ static int ceval(const char *s, cnum_t *out)
     return cerr;
 }
 
-/* 12.5 / -3 / 7 */
 static void fmtd(char *o, cnum_t v)
 {
     unsigned long a = v < 0 ? (unsigned long)(-v) : (unsigned long)v;
@@ -2179,11 +2694,36 @@ static void fmtd(char *o, cnum_t v)
     else fmt(o, "%lu", a / 10);
 }
 
+#define CALCH 17
+#define CALCW 52
+#define CALCX 14
+#define CALCY 4
+static const char *const calkeys[5][6] = {
+    { "A", "B", "C", "D", "E", "F" }, { "7", "8", "9", "(", ")", "Bk" },
+    { "4", "5", "6", "*", "/", "CE" }, { "1", "2", "3", "+", "-", "=" },
+    { "0", ".", "&", "|", "^", "<<" } };
+
+static void calcbuttons(int x, int y, const char *hl)
+{
+    int i, j, l, p;
+    char t[10];
+    for (j = 0; j < 5; j++)
+        for (i = 0; i < 6; i++) {
+            l = strlen(calkeys[j][i]);
+            p = (7 - l) / 2;
+            memset(t, ' ', 7);
+            memcpy(t + p, calkeys[j][i], l);
+            t[7] = 0;
+            buttonx(x + 2 + i * 8, y + 6 + j * 2, t, hl && !strcmp(hl, calkeys[j][i]), A_DLG);
+        }
+}
+
 static void calculator(void)
 {
     static char ex[45];
-    char t[60];
-    int l, x = 14, y = 6, w = 52, i, j, r, isint;
+    char t[60], hk[2];
+    const char *hl = NULL;
+    int l, x = CALCX, y = CALCY, w = CALCW, i, j, r, isint;
     cnum_t v = 0;
     long lv = 0;
     unsigned k;
@@ -2191,25 +2731,26 @@ static void calculator(void)
     char t2[32];
     l = strlen(ex);
     for (;;) {
-        box(x, y, w, 9, A_DLG, "Calculator");
-        vputsn(x + 2, y + 1, A_DLG, ">", 1);
-        vputsn(x + 4, y + 1, A_INP, ex, 45);
+        box(x, y, w, CALCH, A_DLG, "Calculator");
+        for (i = 1; i <= 4; i++) hline(x + 2, y + i, w - 4, A_LCDB, ' ');
+        vputsn(x + 2, y + 1, A_LCDY, ">", 1);
+        vputsn(x + 4, y + 1, A_LCDY, ex, 45);
         r = ceval(ex, &v);
         if (!l) {
-            vputsn(x + 2, y + 3, A_DLG, "E.g.: 10/4  1.5*3  0b1010<<2  (1Fh+$20)*3", w - 4);
+            vputsn(x + 2, y + 2, A_LCD, "", w - 4);
         } else if (r) {
-            vputsn(x + 2, y + 3, A_DLG,
+            vputsn(x + 2, y + 2, A_LCD,
                    r == 2 ? "Division by zero" : "...", w - 4);
         } else {
             fmtd(t2, v);
             fmt(t, "Dec: %s", t2);
-            vputsn(x + 2, y + 3, A_DLG, t, w - 4);
+            vputsn(x + 2, y + 2, A_LCD, t, w - 4);
             isint = (v % 10) == 0;
             lv = v / 10;
             if (isint) {
                 u = (unsigned long)lv;
                 fmt(t, "Hex: %lX", u);
-                vputsn(x + 2, y + 4, A_DLG, t, w - 4);
+                vputsn(x + 2, y + 3, A_LCD, t, w - 4);
                 strcpy(t, "Bin: ");
                 j = 5;
                 i = 31;
@@ -2219,30 +2760,37 @@ static void calculator(void)
                     if (i && !(i & 7)) t[j++] = ' ';
                 }
                 t[j] = 0;
-                vputsn(x + 2, y + 5, A_DLG, t, w - 4);
+                vputsn(x + 2, y + 4, A_LCD, t, w - 4);
             }
         }
-        vputsn(x + 2, y + 7, A_DLG, "Enter = use result   Esc = close", w - 4);
+        calcbuttons(x, y, hl);
         scur(x + 4 + l, y + 1);
         k = getkey();
+        hl = NULL;
         if (k == K_ESC) break;
         if (k == K_ENTER) {
+            hl = "=";
             if (l && !r) {
                 fmtd(ex, v);
                 l = strlen(ex);
             }
             continue;
         }
-        if (k == K_BS) { if (l) ex[--l] = 0; continue; }
+        if (k == K_BS) { hl = "Bk"; if (l) ex[--l] = 0; continue; }
+        if (k == K_DEL) { hl = "CE"; ex[0] = 0; l = 0; continue; }
         k &= 0xFF;
-        if (k >= 32 && k < 127 && l < 44) { ex[l++] = (char)k; ex[l] = 0; }
+        if (k >= 32 && k < 127 && l < 44) {
+            ex[l++] = (char)k; ex[l] = 0;
+            hk[0] = (char)toupper(k); hk[1] = 0;
+            for (j = 0; j < 5; j++)
+                for (i = 0; i < 6; i++) if (!strcmp(calkeys[j][i], hk)) hl = calkeys[j][i];
+        }
     }
 }
 
-/* calculator as a floating window over any screen (viewer / editor) */
 static void calcpop(void)
 {
-    int x = 14, y = 6, w = 52, h = 9, r, c;
+    int x = CALCX, y = CALCY, w = CALCW, h = CALCH, r, c;
     unsigned short *sv = popbuf;
     unsigned cx, dx;
     union REGS rg;
@@ -2268,14 +2816,12 @@ static void calcpop(void)
 
 static void dofind(void);
 
-/* compares the two panels: marks the files that are not in the other
-   panel or that differ in size / date / time (not the directories) */
 static void docompare(void)
 {
     int i, j, d, n0, n1;
     FENT *a, *b;
     for (d = 0; d < 2; d++) {
-        PANEL *p = &pan[d], *o = &pan[1 - d];
+        PANEL *p = &paneles[d], *o = &paneles[1 - d];
         for (i = 0; i < p->n; i++) {
             a = &p->f[i];
             a->sel = 0;
@@ -2292,68 +2838,96 @@ static void docompare(void)
         }
         recount(p);
     }
-    n0 = pan[0].nsel; n1 = pan[1].nsel;
+    n0 = paneles[0].nsel; n1 = paneles[1].nsel;
     if (!n0 && !n1) msgbox("Compare", "The directories are the same");
 }
 
-/* ---------------- drop-down menu (F9) ---------------- */
+enum { M_SEP, M_SELDIRS, M_SELFILES, M_FULL, M_BRIEF, M_LFN, M_NAME, M_EXT, M_DATE, M_SIZE, M_UNSORT, M_REREAD, M_DRIVE,
+       M_VIEW, M_EDIT, M_COPY, M_MOVE, M_MKDIR, M_MKFILE, M_DEL, M_RENAME, M_MASS, M_SPLIT, M_JOIN, M_ATTR,
+       M_SELGRP, M_DESELGRP, M_INVERT, M_QUIT, M_FORMAT, M_LABEL, M_COPYDISK, M_FIND, M_COMPDIR, M_SWAP, M_PANELS, M_SYSINFO,
+       M_EDEXT, M_CALC, M_CD, M_AGENDA, M_ASCII, M_COMPFILES, M_CELLS, M_CONFIG, M_ABOUT };
+
+typedef struct { const char *txt; const char *key; int id; } MITEM;
+
+static const MITEM mi_panel[] = {
+    { "Full", "", M_FULL }, { "Brief", "", M_BRIEF }, { "Long File Names", "", M_LFN }, { "", "", M_SEP },
+    { "Name", "Ctrl+F3", M_NAME }, { "Extension", "Ctrl+F4", M_EXT }, { "Date", "Ctrl+F5", M_DATE },
+    { "Size", "Ctrl+F6", M_SIZE }, { "Unsorted", "", M_UNSORT }, { "", "", M_SEP },
+    { "Select only dirs", "", M_SELDIRS }, { "Select only files", "", M_SELFILES }, { "", "", M_SEP },
+    { "Re-read", "Ctrl+R", M_REREAD }, { "Drive...", "", M_DRIVE }
+};
+static const MITEM mi_files[] = {
+    { "View", "F3", M_VIEW }, { "Edit", "F4", M_EDIT }, { "Copy", "F5", M_COPY }, { "Rename or move", "F6", M_MOVE },
+    { "Rename", "Alt+F6", M_RENAME }, { "Make directory", "F7", M_MKDIR }, { "Make file", "Alt+F7", M_MKFILE },
+    { "Delete", "F8", M_DEL }, { "", "", M_SEP }, { "Mass rename", "", M_MASS }, { "Split file", "", M_SPLIT },
+    { "Join files", "", M_JOIN }, { "Attributes", "Ctrl+A", M_ATTR }, { "", "", M_SEP },
+    { "Select group", "+", M_SELGRP }, { "Deselect group", "-", M_DESELGRP }, { "Invert selection", "*", M_INVERT },
+    { "", "", M_SEP }, { "Quit", "F10", M_QUIT }
+};
+static const MITEM mi_disk[] = { { "Format diskette", "", M_FORMAT }, { "Label disk", "", M_LABEL }, { "", "", M_SEP },
+    { "Copy diskette", "", M_COPYDISK } };
+static const MITEM mi_cmds[] = {
+    { "Find files", "Ctrl+F", M_FIND }, { "Compare dirs", "Ctrl+D", M_COMPDIR }, { "", "", M_SEP },
+    { "Swap panels", "Ctrl+U", M_SWAP }, { "Panels on/off", "Ctrl+O", M_PANELS }, { "System info", "", M_SYSINFO },
+    { "", "", M_SEP }, { "Edit NC.EXT", "", M_EDEXT }
+};
+static const MITEM mi_utils[] = {
+    { "Calculator", "Ctrl+C", M_CALC }, { "CD Player", "Ctrl+P", M_CD }, { "Agenda", "", M_AGENDA },
+    { "ASCII table", "", M_ASCII }, { "Compare files", "", M_COMPFILES }, { "Spreadsheet", "", M_CELLS }
+};
+static const MITEM mi_opts[] = { { "Configuration...", "", M_CONFIG }, { "About", "", M_ABOUT } };
+
+#define NITEMS(a) ((int)(sizeof(a) / sizeof(a[0])))
+
+static const MITEM *menulist(int m, int *n)
+{
+    if (m == 0 || m == NMENU - 1) { *n = NITEMS(mi_panel); return mi_panel; }
+    if (m == 1) { *n = NITEMS(mi_files); return mi_files; }
+    if (m == 2) { *n = NITEMS(mi_disk); return mi_disk; }
+    if (m == 3) { *n = NITEMS(mi_cmds); return mi_cmds; }
+    if (m == 4) { *n = NITEMS(mi_utils); return mi_utils; }
+    *n = NITEMS(mi_opts);
+    return mi_opts;
+}
+
 static int menuitems(int m)
 {
-    if (m == 0 || m == NMENU - 1) return 5;
-    if (m == 4) return 5;
-    if (m == 3) return 1;
-    if (m == 2) return 1;
-    if (m == 1) return 10;
-    return 0;
+    int n;
+    menulist(m, &n);
+    return n;
 }
 
 static void menutext(int m, int it, char *t)
 {
-    if (m == 1) {
-        if (it == 0) fmt(t, " %-15s%7s", "Find files", "Ctrl+F");
-        else if (it == 1) fmt(t, " %-15s%7s", "Make directory", "F7");
-        else if (it == 2) fmt(t, " %-15s%7s", "Make file", "Alt+F7");
-        else if (it == 3) fmt(t, " %-15s%7s", "Rename", "Alt+F6");
-        else if (it == 4) fmt(t, " %-15s%7s", "Mass rename", "");
-        else if (it == 5) fmt(t, " %-15s%7s", "Attributes", "Ctrl+A");
-        else if (it == 6) fmt(t, " %-15s%7s", "Invert select", "*");
-        else if (it == 7) fmt(t, " %-15s%7s", "Split file", "");
-        else if (it == 8) fmt(t, " %-15s%7s", "Join files", "");
-        else fmt(t, " %-15s%7s", "Format disk", "");
-    } else if (m == 3) {
-        strcpy(t, " About");
-    } else if (m == 2) {
-        fmt(t, " %-15s%7s", "Compare dirs", "Ctrl+D");
-    } else if (m == 4) {
-        if (it == 0) fmt(t, " %-15s%7s", "Calculator", "Ctrl+C");
-        else if (it == 1) fmt(t, " %-15s%7s", "CD Player", "Ctrl+P");
-        else if (it == 2) fmt(t, " %-15s%7s", "Agenda", "");
-        else if (it == 3) fmt(t, " %-15s%7s", "ASCII table", "");
-        else fmt(t, " %-15s%7s", "Compare files", "");
+    int n, side = m ? 1 : 0, on = 0, id;
+    const MITEM *mi = &menulist(m, &n)[it];
+    const char *key = mi->key;
+    id = mi->id;
+    if (m == 0 || m == NMENU - 1) {
+        if (id >= M_FULL && id <= M_LFN) on = paneles[side].brief == (id == M_FULL ? 0 : id == M_BRIEF ? 1 : 2);
+        else if (id >= M_NAME && id <= M_UNSORT) on = paneles[side].sort == id - M_NAME;
+        if (id == M_DRIVE) key = side ? "Alt+F2" : "Alt+F1";
     }
-    else if (it == 0) strcpy(t, " Select only dirs");
-    else if (it == 1) strcpy(t, " Select only files");
-    else if (it == 3) fmt(t, " %-15sCtrl+F%d", pan[m ? 1 : 0].brief ? "Full mode" : "Brief mode", m ? 2 : 1);
-    else if (it == 4) {
-        static const char *sn[4] = { "name", "ext", "date", "size" };
-        fmt(t, " Sort: %-9s Ctrl+F3-F6", sn[pan[m ? 1 : 0].sort]);
-    }
-    else fmt(t, " Drive          Alt+F%d", m ? 2 : 1);
+    fmt(t, " %c%-17s%8s", on ? 0x10 : ' ', mi->txt, key);
+}
+
+static void aboutline(int y, const char *t)
+{
+    vputsn(18 + (44 - (int)strlen(t)) / 2, y, A_DLG, t, (int)strlen(t));
 }
 
 static void doabout(void)
 {
-    box(18, 8, 44, 9, A_DLG, "About");
-    vputsn(20, 10, A_DLG, "          Noname Commander", 40);
-    vputsn(20, 12, A_DLG, "        Programado por TheElf", 40);
-    vputsn(20, 13, A_DLG, "     Thank for using my software!", 40);
-    button(36, 14, "  Ok  ", 1);
+    box(17, 7, 46, 11, A_DLG, "About");
+    aboutline(9, "Noname Commander");
+    aboutline(11, "Programado por TheElf");
+    aboutline(12, "Thank for using my software!");
+    button(37, 15, "  Ok  ", 1);
     cshape(0);
     getkey();
     cshape(1);
 }
 
-/* external utilities (UTILS.EXE next to NC): run without covering the NC screen */
 static void runutil(const char *args)
 {
     char c[130];
@@ -2365,10 +2939,9 @@ static void runutil(const char *args)
     quiet = 0;
 }
 
-/* compares the current file with the one in the other panel (or the 2 selected) */
 static void comparefiles(void)
 {
-    PANEL *p = &pan[act], *q = &pan[1 - act];
+    PANEL *p = &paneles[activo], *q = &paneles[1 - activo];
     FENT *e, *f = NULL;
     char fb[100], args[110];
     int i, n1 = -1, n2 = -1;
@@ -2390,10 +2963,8 @@ static void comparefiles(void)
     runutil(args);
 }
 
-/* ---------------- mass rename ---------------- */
 static char mrn[24] = "*", mre[12] = "*", mrf[24], mrr[24], mrs[8] = "1";
 
-/* applies a mask: * = original text, ### = counter with that width */
 static void applymask(const char *mask, const char *orig, long num, char *o, int max)
 {
     int n = 0, w, l;
@@ -2413,7 +2984,6 @@ static void applymask(const char *mask, const char *orig, long num, char *o, int
     o[n] = 0;
 }
 
-/* replaces f with r (case insensitive) */
 static void replall(char *s, const char *f, const char *r, int max)
 {
     char t[80];
@@ -2510,7 +3080,7 @@ static int massform(PANEL *p, int *ix, int cnt)
 
 static void domass(void)
 {
-    PANEL *p = &pan[act];
+    PANEL *p = &paneles[activo];
     int *ix, i, n = 0, cnt = 0, top = 0, rows = 13, fail = 0, ren = 0;
     char (*nw)[13], po[100], pn[100], pt[100];
     long start;
@@ -2529,7 +3099,6 @@ static void domass(void)
     start = atol(mrs);
     for (i = 0; i < cnt; i++) massname(p->f[ix[i]].name, start + i, nw[i]);
 
-    /* preview */
     cshape(0);
     for (;;) {
         box(8, 3, 64, 19, A_DLG, "Preview");
@@ -2553,16 +3122,15 @@ static void domass(void)
     }
     cshape(1);
 
-    /* phase 1: temporary names (so names can be swapped) */
     for (i = 0; i < cnt; i++) {
         nw[i][12] = 0;
-        if (!strcmp(p->f[ix[i]].name, nw[i]) || !nw[i][0]) { nw[i][12] = 2; continue; }   /* 2 = do not touch */
+        if (!strcmp(p->f[ix[i]].name, nw[i]) || !nw[i][0]) { nw[i][12] = 2; continue; }
         mkpath(po, p->path, p->f[ix[i]].name);
         fmt(b, "~rn%04d.tmp", i);
         mkpath(pt, p->path, b);
         if (rename(po, pt)) { nw[i][12] = 2; fail++; }
     }
-    /* phase 2: final name */
+
     for (i = 0; i < cnt; i++) {
         if (nw[i][12] == 2) continue;
         fmt(b, "~rn%04d.tmp", i);
@@ -2575,67 +3143,433 @@ static void domass(void)
         } else ren++;
     }
     free(ix); free(nw);
-    refresh(act);
+    recargar(activo);
     if (fail) {
         fmt(b, "%d renamed, %d with errors (already exists)", ren, fail);
         msgbox("Mass rename", b);
     }
 }
 
+static void editor(const char *fn, const char *dir);
+
+static void intercambiar_paneles(void)
+{
+    PANEL t;
+    int x0 = paneles[0].x, x1 = paneles[1].x;
+    t = paneles[0]; paneles[0] = paneles[1]; paneles[1] = t;
+    paneles[0].x = x0; paneles[1].x = x1;
+    saveini();
+}
+
+static void sysinfo(void)
+{
+    union REGS r;
+    char b[60];
+    unsigned long kb;
+    r.h.ah = 0x30;
+    int86(0x21, &r, &r);
+    box(18, 6, 44, 12, A_DLG, "System information");
+    fmt(b, " DOS version       %d.%02d", r.h.al, r.h.ah);
+    vputsn(20, 8, A_DLG, b, 40);
+    r.h.ah = 0x48; r.x.bx = 0xFFFF;
+    int86(0x21, &r, &r);
+    kb = (unsigned long)r.x.bx >> 6;
+    fmt(b, " Free memory       %lu KB", kb);
+    vputsn(20, 9, A_DLG, b, 40);
+    fmt(b, " Video             %s", mono ? "Monochrome" : "Color");
+    vputsn(20, 10, A_DLG, b, 40);
+    fmt(b, " Long file names   %s", lfn_ok ? "Yes" : "No");
+    vputsn(20, 11, A_DLG, b, 40);
+    fmt(b, " Current drive     %c:", toupper(paneles[activo].path[0]));
+    vputsn(20, 12, A_DLG, b, 40);
+    button(37, 15, "  Ok  ", 1);
+    cshape(0);
+    getkey();
+    cshape(1);
+}
+
+static void config_fixed(int bx, int by)
+{
+    grp(bx + 2, by + 2, 40, 5, "Screen colors");
+    grp(bx + 2, by + 7, 40, 4, "Screen options");
+}
+
+static void configdlg(void)
+{
+    FITEM it[7];
+    int sel = cscheme, clk = mostrar_reloj, cex = confirmar_salida, r, bx = 18, by = 5;
+    setitem(&it[0], 3, bx + 5, by + 3, 0, 0, &sel, NULL, "Color 1");
+    setitem(&it[1], 3, bx + 5, by + 4, 0, 1, &sel, NULL, "Color 2");
+    setitem(&it[2], 3, bx + 5, by + 5, 0, 2, &sel, NULL, "B & W");
+    setitem(&it[3], 1, bx + 5, by + 8, 0, 0, &clk, NULL, "Clock");
+    setitem(&it[4], 1, bx + 5, by + 9, 0, 0, &cex, NULL, "Confirm exit");
+    setitem(&it[5], 2, bx + 12, by + 12, 0, 1, NULL, NULL, "  Ok  ");
+    setitem(&it[6], 2, bx + 24, by + 12, 0, 0, NULL, NULL, "  Cancel  ");
+    formfocus = 0;
+    r = runform(bx, by, 44, 15, "Configuration", it, 7, config_fixed);
+    if (r != 1) return;
+    cscheme = sel;
+    mostrar_reloj = clk;
+    confirmar_salida = cex;
+    col = mono ? colm : (cscheme == 1 ? colc2 : (cscheme == 2 ? colm : colc));
+    saveini();
+}
+
+typedef struct { int spt, heads, cyls; } GEO;
+
+static char imgpath[70] = "FLOPPY.IMG";
+
+/* El DMA del disquete no puede cruzar un limite de 64K. Se pide un buffer de
+   18 KB y se elige adentro un tramo de 9 KB (una pista) que no lo cruce. */
+static unsigned char __far *dmaptr(unsigned char __far *base)
+{
+    unsigned long p = ((unsigned long)FP_SEG(base) << 4) + FP_OFF(base);
+    unsigned o = 0;
+    if ((p & 0xFFFFUL) + 9216UL > 0x10000UL) o = (unsigned)(0x10000UL - (p & 0xFFFFUL));
+    return base + o;
+}
+
+static int bio(int rw, int d, int c, int h, int s, int n, unsigned char __far *p)
+{
+    union REGS r;
+    struct SREGS sr;
+    int t;
+    for (t = 0; t < 3; t++) {
+        segread(&sr);
+        r.h.ah = rw ? 3 : 2;
+        r.h.al = (unsigned char)n;
+        r.h.ch = (unsigned char)(c & 255);
+        r.h.cl = (unsigned char)((s & 63) | ((c >> 2) & 0xC0));
+        r.h.dh = (unsigned char)h;
+        r.h.dl = (unsigned char)d;
+        r.x.bx = FP_OFF(p);
+        sr.es = FP_SEG(p);
+        int86x(0x13, &r, &r, &sr);
+        if (!r.x.cflag) return 0;
+        r.h.ah = 0;
+        r.h.dl = (unsigned char)d;
+        int86(0x13, &r, &r);
+    }
+    return 1;
+}
+
+/* La geometria del disquete sale del sector de arranque (BPB). Para una imagen
+   sale del tamano del archivo (360K, 720K, 1.2M o 1.44M). */
+static int geo_from_disk(int d, GEO *g, unsigned char __far *p)
+{
+    unsigned tot;
+    if (bio(0, d, 0, 0, 1, 1, p)) return 1;
+    if ((p[0x0B] | (p[0x0C] << 8)) != 512) return 1;
+    g->spt = p[0x18];
+    g->heads = p[0x1A];
+    tot = p[0x13] | (p[0x14] << 8);
+    if (!tot || g->spt < 1 || g->spt > 18 || g->heads < 1 || g->heads > 2) return 1;
+    g->cyls = tot / (g->spt * g->heads);
+    if (g->cyls < 35 || g->cyls > 82) return 1;
+    return 0;
+}
+
+static int geo_from_size(long sz, GEO *g)
+{
+    static const long sizes[4] = { 368640L, 737280L, 1228800L, 1474560L };
+    static const int spt[4] = { 9, 9, 15, 18 };
+    static const int cyl[4] = { 40, 80, 80, 80 };
+    int i;
+    for (i = 0; i < 4; i++)
+        if (sz == sizes[i]) { g->spt = spt[i]; g->heads = 2; g->cyls = cyl[i]; return 0; }
+    return 1;
+}
+
+static int stopkey(void)
+{
+    if (kbhit()) return getkey() == K_ESC;
+    return 0;
+}
+
+static int disk2file(int d, const char *path, GEO *g, unsigned char __far *p, int *bad)
+{
+    int fd, c, h, s, n = g->spt * 512;
+    unsigned w;
+    char t[60];
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IREAD | S_IWRITE);
+    if (fd < 0) return 1;
+    for (c = 0; c < g->cyls; c++) {
+        fmt(t, "Reading cylinder %d of %d", c + 1, g->cyls);
+        status("Copy diskette", t);
+        if (stopkey()) { close(fd); return 2; }
+        for (h = 0; h < g->heads; h++) {
+            if (bio(0, d, c, h, 1, g->spt, p))
+                for (s = 1; s <= g->spt; s++)
+                    if (bio(0, d, c, h, s, 1, p + (s - 1) * 512)) {
+                        _fmemset(p + (s - 1) * 512, 0, 512);
+                        (*bad)++;
+                    }
+            if (_dos_write(fd, p, n, &w) || w != (unsigned)n) { close(fd); return 1; }
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static int file2disk(int d, const char *path, GEO *g, unsigned char __far *p)
+{
+    int fd, c, h, n = g->spt * 512;
+    unsigned w;
+    char t[60];
+    fd = open(path, O_RDONLY | O_BINARY);
+    if (fd < 0) return 1;
+    for (c = 0; c < g->cyls; c++) {
+        fmt(t, "Writing cylinder %d of %d", c + 1, g->cyls);
+        status("Copy diskette", t);
+        if (stopkey()) { close(fd); return 2; }
+        for (h = 0; h < g->heads; h++) {
+            if (_dos_read(fd, p, n, &w) || w != (unsigned)n) { close(fd); return 1; }
+            if (bio(1, d, c, h, 1, g->spt, p)) { close(fd); return 3; }
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static void dcopy_fixed(int bx, int by)
+{
+    grp(bx + 2, by + 2, 38, 5, "Source");
+    grp(bx + 2, by + 7, 38, 5, "Target");
+    vputsn(bx + 3, by + 12, A_DLG, "Image file", 10);
+    vput(bx, by + 13, A_DLG, 0xC7); hline(bx + 1, by + 13, 40, A_DLG, 0xC4); vput(bx + 41, by + 13, A_DLG, 0xB6);
+}
+
+static void dodiskcopy(int src, int dst)
+{
+    FITEM it[10];
+    unsigned char __far *base, __far *p;
+    char tmp[100], *file, t[100];
+    GEO g;
+    long sz;
+    int r, made = 0, bad = 0, bx = 19, by = 6, fd;
+    static const char *lab[3] = { "A:", "B:", "Image file" };
+    setitem(&it[0], 3, bx + 4, by + 3, 0, 0, &src, NULL, lab[0]);
+    setitem(&it[1], 3, bx + 4, by + 4, 0, 1, &src, NULL, lab[1]);
+    setitem(&it[2], 3, bx + 4, by + 5, 0, 2, &src, NULL, lab[2]);
+    setitem(&it[3], 3, bx + 4, by + 8, 0, 0, &dst, NULL, lab[0]);
+    setitem(&it[4], 3, bx + 4, by + 9, 0, 1, &dst, NULL, lab[1]);
+    setitem(&it[5], 3, bx + 4, by + 10, 0, 2, &dst, NULL, lab[2]);
+    setitem(&it[6], 0, bx + 15, by + 12, 24, 0, NULL, imgpath, "");
+    it[6].max = 66;
+    setitem(&it[7], 2, bx + 8, by + 14, 0, 1, NULL, NULL, "  Ok  ");
+    setitem(&it[8], 2, bx + 22, by + 14, 0, 0, NULL, NULL, "  Cancel  ");
+    formfocus = 7;
+    r = runform(bx, by, 42, 17, "Copy diskette", it, 9, dcopy_fixed);
+    if (r != 1) return;
+    if (src == 2 && dst == 2) { msgbox("Copy diskette", "Choose a floppy drive in source or target"); return; }
+    base = (unsigned char __far *)_fmalloc(18432);
+    if (!base) { msgbox("Error", "Not enough memory"); return; }
+    p = dmaptr(base);
+    file = imgpath;
+    if (src != 2 && dst != 2) { fmt(tmp, "%sNCFLOP.TMP", extdir); file = tmp; made = 1; }
+    if (src == 2) {
+        fd = open(file, O_RDONLY | O_BINARY);
+        if (fd < 0) { msgbox("Error", "Cannot open the image file"); _ffree(base); return; }
+        sz = filelength(fd);
+        close(fd);
+        if (geo_from_size(sz, &g)) { msgbox("Error", "The image is not a 360K, 720K, 1.2M or 1.44M floppy"); _ffree(base); return; }
+    } else if (dst == 2) {
+        fd = open(file, O_RDONLY | O_BINARY);
+        if (fd >= 0) {
+            close(fd);
+            if (!confirm("Copy diskette", "The image file exists. Overwrite?")) { _ffree(base); return; }
+        }
+    }
+    if (dst != 2) {
+        fmt(t, "Everything on %c: will be erased. Continue?", 'A' + dst);
+        if (!confirm("Copy diskette", t)) { _ffree(base); return; }
+    }
+    if (src != 2) {
+        if (geo_from_disk(src, &g, p)) { msgbox("Error", "Cannot read the disk (is it a DOS floppy?)"); _ffree(base); return; }
+        r = disk2file(src, file, &g, p, &bad);
+        if (r) {
+            msgbox("Copy diskette", r == 2 ? "Cancelled" : "Read error");
+            if (made) unlink(file);
+            _ffree(base);
+            return;
+        }
+    }
+    if (dst != 2) {
+        if (src == dst) {
+            fmt(t, "Insert the target disk in %c: and continue?", 'A' + dst);
+            if (!confirm("Copy diskette", t)) { if (made) unlink(file); _ffree(base); return; }
+        }
+        r = file2disk(dst, file, &g, p);
+        if (r) msgbox("Copy diskette", r == 2 ? "Cancelled" : r == 3 ? "Write error (is the disk formatted for this size?)" : "File error");
+    } else r = 0;
+    if (made) unlink(file);
+    _ffree(base);
+    if (!r) {
+        if (bad) { fmt(t, "Done. %d sectors could not be read (filled with zeros)", bad); msgbox("Copy diskette", t); }
+        else msgbox("Copy diskette", "Done");
+    }
+    recargar(0);
+    recargar(1);
+}
+
+static void fmt_fixed(int bx, int by)
+{
+    grp(bx + 2, by + 2, 22, 4, "Drive");
+    grp(bx + 2, by + 6, 22, 6, "Size");
+    grp(bx + 26, by + 2, 32, 4, "Options");
+    grp(bx + 26, by + 6, 32, 4, "Format Type");
+    vputsn(bx + 28, by + 3, A_DLG, "Volume Label", 12);
+    vput(bx, by + 12, A_DLG, 0xC7); hline(bx + 1, by + 12, 58, A_DLG, 0xC4); vput(bx + 59, by + 12, A_DLG, 0xB6);
+}
+
+static void dofmt(void)
+{
+    static const char *cf[4] = { "360", "720", "1200", "1440" };
+    static const char *cn[4] = { "360K", "720K", "1.2M", "1.44M" };
+    static char vol[12];
+    FITEM it[12];
+    int d = 0, c = 3, sys = 0, quick = 0, r, bx = 10, by = 4, i;
+    char b[80];
+    setitem(&it[0], 3, bx + 4, by + 3, 0, 0, &d, NULL, "A:");
+    setitem(&it[1], 3, bx + 4, by + 4, 0, 1, &d, NULL, "B:");
+    for (i = 0; i < 4; i++) setitem(&it[2 + i], 3, bx + 4, by + 7 + i, 0, i, &c, NULL, cn[i]);
+    setitem(&it[6], 0, bx + 41, by + 3, 11, 0, NULL, vol, "");
+    setitem(&it[7], 1, bx + 28, by + 4, 0, 0, &sys, NULL, "Make System Disk");
+    setitem(&it[8], 3, bx + 28, by + 7, 0, 0, &quick, NULL, "Normal");
+    setitem(&it[9], 3, bx + 28, by + 8, 0, 1, &quick, NULL, "Quick");
+    setitem(&it[10], 2, bx + 14, by + 13, 0, 1, NULL, NULL, "  Format  ");
+    setitem(&it[11], 2, bx + 32, by + 13, 0, 0, NULL, NULL, "  Cancel  ");
+    formfocus = 10;
+    r = runform(bx, by, 60, 16, "Format diskette", it, 12, fmt_fixed);
+    if (r != 1) return;
+    fmt(b, "Everything on %c: will be erased. Continue?", 'A' + d);
+    if (!confirm("Format", b)) return;
+    fmt(b, "FORMAT %c: /F:%s%s", 'A' + d, cf[c], quick ? " /Q" : "");
+    if (vol[0]) { strcat(b, " /V:"); strcat(b, vol); }
+    runcmd(b, 0);
+    if (sys) {
+        fmt(b, "SYS %c:", 'A' + d);
+        runcmd(b, 0);
+    }
+}
+
+static void lab_fixed(int bx, int by)
+{
+    vputsn(bx + 3, by + 2, A_DLG, "Label for drive", 15);
+    vput(bx, by + 4, A_DLG, 0xC7); hline(bx + 1, by + 4, 38, A_DLG, 0xC4); vput(bx + 39, by + 4, A_DLG, 0xB6);
+}
+
+static void dolabel(void)
+{
+    static char vol[12];
+    FITEM it[3];
+    int r, bx = 20, by = 8;
+    char b[40];
+    fmt(b, "Label for drive %c:", toupper(paneles[activo].path[0]));
+    vol[0] = 0;
+    setitem(&it[0], 0, bx + 22, by + 2, 11, 0, NULL, vol, "");
+    setitem(&it[1], 2, bx + 8, by + 5, 0, 1, NULL, NULL, "  Ok  ");
+    setitem(&it[2], 2, bx + 22, by + 5, 0, 0, NULL, NULL, "  Cancel  ");
+    formfocus = 0;
+    r = runform(bx, by, 40, 8, "Label disk", it, 3, lab_fixed);
+    if (r != 1) return;
+    fmt(b, "LABEL %c:%s", toupper(paneles[activo].path[0]), vol);
+    runcmd(b, 0);
+}
+
 static void menurun(int m, int it)
 {
-    int side = m ? 1 : 0;
-    if (m == 1) {
-        if (it == 0) dofind();
-        else if (it == 1) domkdir();
-        else if (it == 2) domkfile();
-        else if (it == 3) dorename();
-        else if (it == 4) domass();
-        else if (it == 5) doattr();
-        else if (it == 6) invertsel(&pan[act]);
-        else if (it == 7) dosplit();
-        else if (it == 8) dojoin();
-        else dofmt();
-    } else if (m == 2) {
-        docompare();
-    } else if (m == 3) {
-        doabout();
-    } else if (m == 4) {
-        if (it == 0) calculator();
-        else if (it == 1) cdplayer();
-        else if (it == 2) runutil("-agenda");
-        else if (it == 3) runutil("-ascii");
-        else comparefiles();
+    int n, side = m ? 1 : 0, id;
+    char fn[100];
+    id = menulist(m, &n)[it].id;
+    if (m == NMENU - 1) side = 1;
+    switch (id) {
+    case M_SELDIRS: selonly(&paneles[side], 1); break;
+    case M_SELFILES: selonly(&paneles[side], 0); break;
+    case M_FULL: panelmode(side, 0); break;
+    case M_BRIEF: panelmode(side, 1); break;
+    case M_LFN: panelmode(side, 2); break;
+    case M_NAME: case M_EXT: case M_DATE: case M_SIZE: case M_UNSORT:
+        paneles[side].sort = id - M_NAME;
+        reordenar(&paneles[side]);
+        saveini();
+        break;
+    case M_REREAD: recargar(0); recargar(1); break;
+    case M_DRIVE: dodrive(side); break;
+    case M_VIEW: injkey = K_F3; break;
+    case M_EDIT: injkey = K_F4; break;
+    case M_COPY: hacer_copia(0); break;
+    case M_MOVE: hacer_copia(1); break;
+    case M_MKDIR: domkdir(); break;
+    case M_MKFILE: domkfile(); break;
+    case M_DEL: hacer_borrado(); break;
+    case M_RENAME: dorename(); break;
+    case M_MASS: domass(); break;
+    case M_SPLIT: dosplit(); break;
+    case M_JOIN: dojoin(); break;
+    case M_ATTR: doattr(); break;
+    case M_SELGRP: doselect(1); break;
+    case M_DESELGRP: doselect(0); break;
+    case M_INVERT: invertsel(&paneles[activo]); break;
+    case M_QUIT: quit(); break;
+    case M_FORMAT: dofmt(); break;
+    case M_LABEL: dolabel(); break;
+    case M_COPYDISK: dodiskcopy(0, 1); break;
+    case M_FIND: dofind(); break;
+    case M_COMPDIR: docompare(); break;
+    case M_SWAP: intercambiar_paneles(); break;
+    case M_PANELS: mostrar_pantalla_usuario(); cshape(1); getkey(); break;
+    case M_SYSINFO: sysinfo(); break;
+    case M_EDEXT:
+        fmt(fn, "%sNC.EXT", extdir);
+        editor(fn, paneles[activo].path);
+        recargar(0);
+        recargar(1);
+        break;
+    case M_CALC: calculator(); break;
+    case M_CD: cdplayer(); break;
+    case M_AGENDA: runutil("-agenda"); break;
+    case M_ASCII: runutil("-ascii"); break;
+    case M_COMPFILES: comparefiles(); break;
+    case M_CELLS:
+        fmt(fn, "%scells.exe", extdir);
+        quiet = extdir[0] != 0;
+        runcmd(fn, 0);
+        quiet = 0;
+        break;
+    case M_CONFIG: configdlg(); break;
+    case M_ABOUT: doabout(); break;
     }
-    else if (it == 0) selonly(&pan[side], 1);
-    else if (it == 1) selonly(&pan[side], 0);
-    else if (it == 3) { pan[side].brief ^= 1; fixtop(&pan[side]); saveini(); }
-    else if (it == 4) { pan[side].sort = (pan[side].sort + 1) & 3; resort(&pan[side]); saveini(); }
-    else dodrive(side);
 }
 
 static void domenu(void)
 {
-    int m = act ? NMENU - 1 : 0, it = 0, n, j, x, w = 26, full = 1;
+    int m = activo ? NMENU - 1 : 0, it = 0, n, j, x, w = 30, full = 1, id;
+    const MITEM *mi;
     unsigned k;
     char t[40];
 
     cshape(0);
     for (;;) {
-        n = menuitems(m);
+        mi = menulist(m, &n);
         x = mpos[m] - 1;
+        if (x + w + 2 > 80) x = 80 - w - 2;
         if (full) {
-            /* repaints everything only when the menu changes */
             drawall();
             cshape(0);
             j = fmt(t, " %s ", mtitle[m]);
-            vputsn(x, 0, A_SELD, t, j);
-            vput(x + 1, 0, A_SELHOT, mtitle[m][0]);
-            if (n) box(x, 1, w, n + 2, A_DLG, NULL);
+            vputsn(mpos[m] - 1, 0, A_SELD, t, j);
+            vput(mpos[m], 0, A_SELHOT, mtitle[m][0]);
+            box(x, 1, w, n + 2, A_DLG, NULL);
+            if (cscheme == 1 && !mono) {
+                vput(x, 1, A_MBLUE, 0xDA); hline(x + 1, 1, w - 2, A_MBLUE, 0xC4); vput(x + w - 1, 1, A_MBLUE, 0xBF);
+                for (j = 2; j < n + 2; j++) { vput(x, j, A_MBLUE, 0xB3); vput(x + w - 1, j, A_MBLUE, 0xB3); }
+                vput(x, n + 2, A_MBLUE, 0xC0); hline(x + 1, n + 2, w - 2, A_MBLUE, 0xC4); vput(x + w - 1, n + 2, A_MBLUE, 0xD9);
+            }
             full = 0;
         }
-        /* with up/down arrows only the menu lines are repainted */
         for (j = 0; j < n; j++) {
+            if (mi[j].id == M_SEP) { hline(x + 1, 2 + j, w - 2, cscheme == 1 && !mono ? A_MBLUE : A_DLG, 0xC4); continue; }
             menutext(m, j, t);
             vputhot(x + 1, 2 + j, j == it ? A_SELD : A_DLG, j == it ? A_SELHOT : A_HOT, t, w - 2);
         }
@@ -2643,16 +3577,15 @@ static void domenu(void)
         if (k == K_ESC || k == K_F9 || k == K_F10) break;
         if (k == K_LEFT) { m = (m + NMENU - 1) % NMENU; it = 0; full = 1; }
         else if (k == K_RIGHT) { m = (m + 1) % NMENU; it = 0; full = 1; }
-        else if (n && k == K_UP) it = it ? it - 1 : n - 1;
-        else if (n && k == K_DOWN) it = (it + 1) % n;
-        else if (n && k == K_ENTER) { cshape(1); menurun(m, it); return; }
+        else if (k == K_UP) { do it = it ? it - 1 : n - 1; while (mi[it].id == M_SEP); }
+        else if (k == K_DOWN) { do it = (it + 1) % n; while (mi[it].id == M_SEP); }
+        else if (k == K_ENTER) { cshape(1); menurun(m, it); return; }
     }
     cshape(1);
 }
 
-/* ---------------- viewer F3 ---------------- */
 static int vfd;
-static unsigned char *vlb;   /* 256 bytes to look for the start of the line */
+static unsigned char *vlb;
 
 static int rdat(long pos, unsigned char *b, int n)
 {
@@ -2678,24 +3611,58 @@ static long linestart(long q)
     return from;
 }
 
+/* Para subir una linea en el visor hay que repetir el mismo corte que hace el
+   dibujo al bajar: se busca el inicio real de la linea logica (hasta 8 KB atras)
+   y se la recorre hacia adelante de a 80 columnas, con tabuladores y \r.
+   Si se calculara de otra forma, la pantalla repetiria lineas o saltaria. */
+static long linestart_far(long q)
+{
+    long from, low = q > 8192 ? q - 8192 : 0;
+    int n, i;
+    while (q > low) {
+        from = q > 256 ? q - 256 : 0;
+        if (from < low) from = low;
+        n = rdat(from, vlb, (int)(q - from));
+        for (i = n - 1; i >= 0; i--) if (vlb[i] == '\n') return from + i + 1;
+        q = from;
+    }
+    return low;
+}
+
+static long rowend(long r)
+{
+    int n, i = 0, x = 0, c;
+    n = rdat(r, vlb, 200);
+    while (i < n && x < 80) {
+        c = vlb[i++];
+        if (c == '\n') return r + i;
+        if (c == '\r') continue;
+        if (c == '\t') { do x++; while (x < 80 && (x & 7)); continue; }
+        x++;
+    }
+    if (x >= 80) {
+        if (i < n && vlb[i] == '\r') i++;
+        if (i < n && vlb[i] == '\n') i++;
+    }
+    return r + i;
+}
+
 static long prevline(long pos)
 {
-    long e = pos, r;
+    long r, nx;
     if (pos <= 0) return 0;
-    if (byteat(pos - 1) == '\n') {
-        e--;
-        if (e > 0 && byteat(e - 1) == '\r') e--;
+    r = linestart_far(pos - 1);
+    for (;;) {
+        nx = rowend(r);
+        if (nx >= pos || nx <= r) return r;
+        r = nx;
     }
-    r = linestart(e);
-    while (e - r > 80) r += 80;
-    return r;
 }
 
 static char vsrch[40];
 static long vmpos = -1;
 static int vmlen;
 
-/* looks for vsrch from position from; returns the position or -1 */
 static long vfind(long from, long size, unsigned char *b)
 {
     int n, i, j, l = strlen(vsrch);
@@ -2774,7 +3741,7 @@ static void viewer0(const char *fn)
             }
             lo[23] = top + i;
         }
-        drawkeys(viewkeys);
+        dibujar_teclas(viewkeys);
 waitkey:
         key = getkey();
         if (key == K_DOWN || key == K_UP || key == K_PGDN || key == K_PGUP) drainkey();
@@ -2837,11 +3804,6 @@ static void viewer(const char *fn)
     viewer0(fn);
 }
 
-/* ---------------- editor buffer ----------------
- * A single DOS block (up to ~1 MB, whatever is free) with a gap
- * [gs,ge) at the cursor position: typing and deleting is instant
- * even if the file is big. Positions are 32 bits.
- */
 static unsigned tseg;
 static unsigned long tcap, tlen, gs, ge;
 static unsigned clipseg;
@@ -2862,7 +3824,6 @@ static void SB(unsigned long p, unsigned char v)
     *LP(p < gs ? p : p + (ge - gs)) = v;
 }
 
-/* moves n bytes (physical positions), in pieces, allowing overlap */
 static void hmove(unsigned long dst, unsigned long src, unsigned long n)
 {
     unsigned m;
@@ -2881,7 +3842,6 @@ static void hmove(unsigned long dst, unsigned long src, unsigned long n)
     }
 }
 
-/* puts the gap at text position at */
 static void egap(unsigned long at)
 {
     unsigned long n;
@@ -2899,7 +3859,6 @@ static void egap(unsigned long at)
     }
 }
 
-/* copies the text [pos,pos+n) to the memory that starts at segment dseg */
 static void rdrange(unsigned dseg, unsigned long pos, unsigned long n)
 {
     unsigned long done = 0, ph;
@@ -2914,7 +3873,6 @@ static void rdrange(unsigned dseg, unsigned long pos, unsigned long n)
     }
 }
 
-/* copies the text [pos,pos+n) to a normal buffer */
 static void rdnear(unsigned char *dst, unsigned long pos, unsigned n)
 {
     unsigned m;
@@ -2928,7 +3886,6 @@ static void rdnear(unsigned char *dst, unsigned long pos, unsigned n)
     }
 }
 
-/* writes the text [pos,pos+n) to a file */
 static int wrrange(int fd, unsigned long pos, unsigned long n)
 {
     unsigned long ph;
@@ -2945,7 +3902,6 @@ static int wrrange(int fd, unsigned long pos, unsigned long n)
     return 1;
 }
 
-/* counts line breaks in physical memory [pa,pb) */
 static unsigned long ncnt(unsigned long pa, unsigned long pb)
 {
     unsigned long c = 0;
@@ -2966,7 +3922,6 @@ static unsigned long ncnt(unsigned long pa, unsigned long pb)
     return c;
 }
 
-/* line breaks in the text [a,b) */
 static unsigned long nlcount(unsigned long a, unsigned long b)
 {
     unsigned long c = 0, m;
@@ -2982,11 +3937,6 @@ static unsigned long nlcount(unsigned long a, unsigned long b)
     return c;
 }
 
-/* ---------------- clipboard ----------------
- * Separate DOS memory block, lasts while NC is open.
- * When a program is run NC exits and DOS frees it.
- * It is requested in UMB if there is any, otherwise at the end of memory.
- */
 static unsigned allochigh(unsigned paras)
 {
     union REGS r;
@@ -3003,7 +3953,6 @@ static unsigned allochigh(unsigned paras)
     return seg;
 }
 
-/* saves the text [a,a+n) in the clipboard */
 static int clipset(unsigned long a, unsigned long n)
 {
     unsigned seg;
@@ -3018,7 +3967,6 @@ static int clipset(unsigned long a, unsigned long n)
     return 1;
 }
 
-/* ---------------- editor F4 ---------------- */
 static unsigned long epos, etop, esa, ecpos, ecln, egoto;
 static unsigned elcol, ewant;
 static int esel, emod, ehex, enib, easc, eovr, ecx, ecy;
@@ -3026,7 +3974,6 @@ static char efn[90], edir[80], emsg[60], sfind[41], srepl[41], lastadd[80];
 
 static const char *editkeys[10] = { "Help","Save","","Hex/Txt","Copy","Paste","Find","Insert","","Quit" };
 
-/* makes sure the gap has at least add bytes */
 static int eroom(unsigned long add)
 {
     unsigned long gap = ge - gs, d, ncap;
@@ -3036,7 +3983,7 @@ static int eroom(unsigned long add)
     d = (add - gap + 16384UL + 15) & ~15UL;
     ncap = tcap + d;
     if (ncap > 0xFFFF0UL || _dos_setblock((unsigned)(ncap >> 4), tseg, &maxp)) {
-        d = (add - gap + 15) & ~15UL;      /* just what is needed */
+        d = (add - gap + 15) & ~15UL;
         ncap = tcap + d;
         if (ncap > 0xFFFF0UL || _dos_setblock((unsigned)(ncap >> 4), tseg, &maxp)) return 0;
     }
@@ -3046,7 +3993,6 @@ static int eroom(unsigned long add)
     return 1;
 }
 
-/* line number of p (cached so it is not counted from the start) */
 static unsigned long elineof(unsigned long p)
 {
     if (p >= ecpos) ecln += nlcount(ecpos, p);
@@ -3093,7 +4039,6 @@ static void edel(unsigned long at, unsigned long n)
 static unsigned char lbuf[128];
 static unsigned char hxb[368];
 
-/* position of the next line break from p, or tlen */
 static unsigned long efindnl(unsigned long p)
 {
     unsigned m;
@@ -3110,7 +4055,6 @@ static unsigned long efindnl(unsigned long p)
     return tlen;
 }
 
-/* start of the line that contains p */
 static unsigned long elstart(unsigned long p)
 {
     unsigned m, i;
@@ -3256,7 +4200,7 @@ static void edrawtext(void)
         }
         if (!stop) {
             if (e == epos) { ecx = cc - elcol; ecy = r + 1; }
-            /* end of line inside the selection */
+
             if (esel && e < tlen && e >= smin && e < smax && cc >= elcol && cc < elcol + 80)
                 v[cc - elcol] = ((unsigned)col[A_CUR] << 8) | ' ';
         }
@@ -3331,11 +4275,10 @@ static void edraw(void)
     }
     vputsn(0, 0, A_KEYL, t, 80);
     if (emsg[0]) vputsn(79 - strlen(emsg), 0, A_KEYL, emsg, strlen(emsg));
-    drawkeys(editkeys);
+    dibujar_teclas(editkeys);
     scur(ecx, ecy);
 }
 
-/* case insensitive search; returns the position or -1 */
 static long efind(unsigned long from, const char *s)
 {
     unsigned n = strlen(s), m, j, i;
@@ -3374,7 +4317,6 @@ static void efindnext(void)
     ewant = ecolof(epos);
 }
 
-/* leaves the cursor at the top so the dialog does not cover the text */
 static void ecursortop(void)
 {
     int i;
@@ -3433,7 +4375,6 @@ static int esave(void)
     return 1;
 }
 
-/* Ctrl+I: appends the current line to the end of another file */
 static void eappend(void)
 {
     char fn[90];
@@ -3452,7 +4393,7 @@ static void eappend(void)
     sz = lseek(fd, 0L, SEEK_END);
     if (sz > 0) {
         lseek(fd, sz - 1, SEEK_SET);
-        if (read(fd, &c, 1) == 1 && c == 0x1A) {   /* removes the ^Z at the end */
+        if (read(fd, &c, 1) == 1 && c == 0x1A) {
             sz--;
             c = '\n';
             if (sz > 0) { lseek(fd, sz - 1, SEEK_SET); read(fd, &c, 1); }
@@ -3610,9 +4551,9 @@ static void editor0(const char *fn, const char *dir)
     }
     paras = (unsigned)(need >> 4);
     if (_dos_allocmem(paras, &tseg)) {
-        /* tseg gets the biggest free block, in paragraphs */
+
         paras = tseg;
-        /* leaves ~32 KB free for the clipboard */
+
         if ((unsigned long)paras * 16UL > (unsigned long)sz + 1024UL + 32768UL) paras -= 2048;
         if ((unsigned long)paras * 16UL < (unsigned long)sz + 1024UL) {
             close(fd);
@@ -3641,7 +4582,7 @@ static void editor0(const char *fn, const char *dir)
     esel = emod = ehex = enib = easc = eovr = 0;
     emsg[0] = 0;
     for (pos = 0, k = 0; pos < tlen && pos < 512; pos++) if (GB(pos) == 0) k++;
-    ehex = k > 0;                  /* with 0 bytes it is binary: it is opened in hex */
+    ehex = k > 0;
     strcpy(efn, fn);
     strcpy(edir, dir);
     if (egoto > 1 && !ehex) {
@@ -3661,7 +4602,7 @@ static void editor0(const char *fn, const char *dir)
         k = getkey();
         sh = *(unsigned char __far *)MK_FP(0x40, 0x17) & 3;
         if (sh) {
-            /* with Shift the numeric keypad gives digits: turn them into arrows */
+
             c = k & 0xFF;
             if ((k >> 8) >= 0x47 && (k >> 8) <= 0x53 && ((c >= '0' && c <= '9') || c == '.')) k &= 0xFF00;
         }
@@ -3673,7 +4614,7 @@ static void editor0(const char *fn, const char *dir)
                 int s0 = esel, n0 = enib;
                 unsigned c0 = elcol;
                 if (ehex) emovehex(k); else emovetext(k);
-                /* no changes (e.g. down arrow at the end): no repaint */
+
                 if (epos == p0 && etop == t0 && esa == a0 && esel == s0 && enib == n0 &&
                     elcol == c0 && !hadmsg) skipdraw = 1;
             }
@@ -3789,12 +4730,8 @@ static void editor(const char *fn, const char *dir)
     editor0(fn, dir);
 }
 
-/* ---------------- finder (Ctrl+F) ----------------
- * Looks for files by name (mask) and, if a text is given, inside the
- * text files (binaries are skipped), like grep.
- */
 typedef struct {
-    unsigned long line;     /* 0 = only the name matches */
+    unsigned long line;
     char path[79];
     char text[45];
 } RES;
@@ -3823,7 +4760,6 @@ static void addres(const char *path, unsigned long line, const char *text)
     r->text[44] = 0;
 }
 
-/* looks for the text (case insensitive) in line fln */
 static int cifind(void)
 {
     unsigned i, j, last;
@@ -3850,7 +4786,6 @@ static int fline(const char *path, unsigned long ln)
     return 1;
 }
 
-/* looks for the text inside a file, 50 lines per file at most */
 static void fgrep(const char *path)
 {
     int fd, n, i, hits = 0;
@@ -3861,7 +4796,7 @@ static void fgrep(const char *path)
     if (fd < 0) return;
     n = read(fd, fbuf, 4096);
     for (i = 0; i < n && i < 512; i++)
-        if (!fbuf[i]) { close(fd); return; }      /* binary: skipped */
+        if (!fbuf[i]) { close(fd); return; }
     fll = 0;
     while (n > 0 && hits < 50 && !fstop) {
         for (i = 0; i < n; i++) {
@@ -3886,7 +4821,6 @@ static unsigned fda, fdb;
 static unsigned long fsg, fsl;
 static int ffilt(const struct find_t *ft);
 
-/* walks the directory in sp (ls = its length) */
 static void fsrch(int ls)
 {
     struct find_t ft;
@@ -3948,7 +4882,7 @@ static void showresults(void)
                     vputsn(2, 2 + i, top + i == cur ? A_SELD : A_DLG, b, 76);
                 } else vputsn(2, 2 + i, A_DLG, "", 76);
             }
-            drawkeys(reskeys);
+            dibujar_teclas(reskeys);
         }
         k = getkey();
         if (k == K_ESC || k == K_F10) break;
@@ -3963,7 +4897,7 @@ static void showresults(void)
         case K_F3:
         case K_F4:
             r = res + cur;
-            if (r->text[0] == '<') break;           /* directory */
+            if (r->text[0] == '<') break;
             _fstrcpy(path, r->path);
             if (k == K_F3) viewer(path);
             else {
@@ -3981,19 +4915,16 @@ static void showresults(void)
         if (cur >= top + 20) top = cur - 19;
     }
     cshape(1);
-    refresh(act ^ 1);
+    recargar(activo ^ 1);
     if (go >= 0) {
         r = res + go;
         _fstrcpy(path, r->path);
         strcpy(dir, path);
         stripdir(dir, nm);
-        chpanel(&pan[act], dir, nm);
-    } else refresh(act);
+        chpanel(&paneles[activo], dir, nm);
+    } else recargar(activo);
 }
 
-/* search filters: date (DOS format) and size, 0 = no filter */
-
-/* dd/mm/yy or dd/mm/yyyy -> DOS date (0 if not valid) */
 static unsigned parsedate(const char *p)
 {
     unsigned v[3];
@@ -4030,7 +4961,6 @@ static int ffilt(const struct find_t *ft)
     return 1;
 }
 
-/* search form: returns 1 = search, 0 = cancel */
 static int findform(void)
 {
     static const char *lab[6] = { "Name or mask", "Contains (text)", "Date from",
@@ -4039,23 +4969,29 @@ static int findform(void)
     static const int fm[6] = { 40, 40, 10, 10, 10, 10 };
     static const int fr[6] = { 2, 4, 6, 7, 8, 9 };
     char *fb[6];
-    int x = 8, y = 4, w = 64, h = 16, f = 0, c, l, i;
+    int x = 8, y = 4, w = 64, h = 16, f = 0, c, l, i, da = A_DLG;
     unsigned k;
     char *b;
     fb[0] = fmask; fb[1] = ftext; fb[2] = fdas; fb[3] = fdbs; fb[4] = fsgs; fb[5] = fsls;
     cshape(0);
     for (;;) {
-        box(x, y, w, h, A_DLG, "Find files");
+        box(x, y, w, h, da, "Find files");
+        grp(x + 1, y + 5, w - 2, 6, "Limits");
+        vput(x, y + 12, da, 0xC7); hline(x + 1, y + 12, w - 2, da, 0xC4); vput(x + w - 1, y + 12, da, 0xB6);
         for (i = 0; i < 6; i++) {
             l = strlen(fb[i]);
-            vputsn(x + 2, y + fr[i], A_DLG, lab[i], 18);
-            vput(x + 21, y + fr[i], A_DLG, '[');
-            vputsn(x + 22, y + fr[i], A_INP, fb[i] + (l > fw[i] ? l - fw[i] : 0), fw[i]);
-            vput(x + 22 + fw[i], y + fr[i], A_DLG, ']');
+            vputsn(x + 2, y + fr[i], da, lab[i], 18);
+            vput(x + 21, y + fr[i], da, '[');
+            if (col[A_DLG] == 0x3F) {
+                int n = l > fw[i] ? fw[i] : l;
+                vputsn(x + 22, y + fr[i], i == f ? A_TXT : da, fb[i] + (l - n), n);
+                hline(x + 22 + n, y + fr[i], fw[i] - n, i == f ? A_TXT : da, 0xFA);
+            } else vputsn(x + 22, y + fr[i], A_INP, fb[i] + (l > fw[i] ? l - fw[i] : 0), fw[i]);
+            vput(x + 22 + fw[i], y + fr[i], da, ']');
         }
-        vputsn(x + 36, y + 6, A_DLG, "dd/mm/yyyy", 12);
-        vputsn(x + 36, y + 7, A_DLG, "dd/mm/yyyy", 12);
-        vputsn(x + 2, y + 11, f == 6 ? A_SELD : A_DLG,
+        vputsn(x + 36, y + 6, da, "dd/mm/yyyy", 12);
+        vputsn(x + 36, y + 7, da, "dd/mm/yyyy", 12);
+        vputsn(x + 2, y + 11, f == 6 ? A_SELD : da,
                fsub ? "[x] Search subdirectories" : "[ ] Search subdirectories", 28);
         button(x + 16, y + 13, "   Find   ", f == 7);
         button(x + 34, y + 13, " Cancel ", f == 8);
@@ -4066,11 +5002,11 @@ static int findform(void)
         } else cshape(0);
         k = getkey();
         c = k & 0xFF;
-        if (k == K_ESC) { cshape(1); return 0; }
+        if (k == K_ESC) { cshape(1); gat = A_DLG; gyl = A_YEL; return 0; }
         if (k == K_DOWN || c == 9) f = (f + 1) % 9;
         else if (k == K_UP || k == 0x0F00) f = (f + 8) % 9;
         else if (k == K_ENTER || c == 13) {
-            if (f == 8) { cshape(1); return 0; }
+            if (f == 8) { cshape(1); gat = A_DLG; gyl = A_YEL; return 0; }
             if (f == 6) fsub = !fsub;
             else break;
         } else if (f == 6 && c == ' ') fsub = !fsub;
@@ -4082,6 +5018,7 @@ static int findform(void)
         }
     }
     cshape(1);
+    gat = A_DLG; gyl = A_YEL;
     return 1;
 }
 
@@ -4118,7 +5055,7 @@ static void dofind(void)
     vputsn(12, 13, A_DLG, "Esc = cancel", 56);
     vbflushq();
     cshape(0);
-    strcpy(sp, pan[act].path);
+    strcpy(sp, paneles[activo].path);
     fsrch(strlen(sp));
     free(fbuf);
     cshape(1);
@@ -4134,20 +5071,14 @@ static void dofind(void)
     _dos_freemem(resseg);
 }
 
-/* ---------------- CD player (Ctrl+P) ----------------
- * Uses MSCDEX (INT 2Fh): the drive itself plays the audio and NC only
- * sends it commands, so the music keeps playing even if you close the window
- * or run programs. MSCDEX or SHSUCDX must be loaded and the drive
- * connected with the audio cable to the sound card.
- */
 #pragma pack(1)
 typedef struct {
     unsigned char len, unit, cmd;
     unsigned status;
     unsigned char res[8];
-    unsigned char media;        /* ioctl: descriptor; play: 0 = HSG address */
-    unsigned long addr;         /* ioctl: pointer to the block; play: start sector */
-    unsigned long num;          /* ioctl: bytes; play: number of sectors */
+    unsigned char media;
+    unsigned long addr;
+    unsigned long num;
     unsigned long vol;
 } CDREQ;
 #pragma pack()
@@ -4171,7 +5102,6 @@ static unsigned cdreq(CDREQ *rq)
     return rq->status;
 }
 
-/* IOCTL: out=0 reads, out=1 writes; cb is the control block */
 static unsigned cdctl(int out, unsigned char *cb, unsigned n)
 {
     CDREQ rq;
@@ -4183,7 +5113,6 @@ static unsigned cdctl(int out, unsigned char *cb, unsigned n)
     return cdreq(&rq);
 }
 
-/* commands without data: 133 = stop/pause, 136 = resume */
 static void cdsimple(int cmd)
 {
     CDREQ rq;
@@ -4203,7 +5132,6 @@ static int cdaudio(int t)
     return !(cdtc[t] & 0x40);
 }
 
-/* reads the disc index; returns the number of tracks or 0 */
 static int cdtoc(void)
 {
     unsigned char cb[8];
@@ -4224,7 +5152,6 @@ static int cdtoc(void)
     return cdlast - cdfirst + 1;
 }
 
-/* plays from track t to the end of the disc */
 static void cdplay(int t)
 {
     CDREQ rq;
@@ -4248,7 +5175,6 @@ static void cdsetvol(void)
     cdctl(1, cb, 9);
 }
 
-/* next audio track in direction d */
 static int cdstep(int d)
 {
     int t = cdsel, n = cdntr;
@@ -4261,8 +5187,6 @@ static int cdstep(int d)
     return cdsel;
 }
 
-/* the Q subcode comes in BCD in some drivers and in binary in others:
- * if a value that is not BCD shows up it is converted to binary */
 static int bcdok(unsigned char b)
 {
     return (b >> 4) < 10 && (b & 15) < 10;
@@ -4276,8 +5200,7 @@ static int cdval(unsigned char b)
 
 static int cdtrack(unsigned char b)
 {
-    /* the track number can come in BCD or binary (0x10 = 10 or 16):
-       if both are valid, the one closest to the current track is chosen */
+
     int bin = b, bcd = bcdok(b) ? (b >> 4) * 10 + (b & 15) : -1;
     int vb = bin >= cdfirst && bin <= cdlast, vd = bcd >= cdfirst && bcd <= cdlast;
     if (vb && vd && bin != bcd)
@@ -4287,7 +5210,6 @@ static int cdtrack(unsigned char b)
     return bin;
 }
 
-/* waits for a key; returns 0 every second to refresh */
 static unsigned cdkey(void)
 {
     unsigned __far *tick = (unsigned __far *)MK_FP(0x40, 0x6C);
@@ -4298,7 +5220,6 @@ static unsigned cdkey(void)
     return normkey(_bios_keybrd(_KEYBRD_READ));
 }
 
-/* big 3x3 digit with half blocks (DB = full, DF = top, DC = bottom) */
 #define BF "\xDB"
 #define BU "\xDF"
 #define BD "\xDC"
@@ -4320,7 +5241,6 @@ static void cdbig(int x, int y, int d, int a)
     vputsn(x, y + 2, a, sg[d][2], 3);
 }
 
-/* 7-column button with the symbol centered and a shadow */
 static void cdbtn(int x, int y, const char *g, int focus)
 {
     char b[8];
@@ -4409,7 +5329,7 @@ static void cdplayer(void)
         }
         blink ^= 1;
         lx = ix + 3;
-        /* black LCD screen */
+
         for (r = 2; r <= 9; r++) hline(ix, y + r - 1, iw, A_LCD, ' ');
         vput(ix, y + 1, A_LCDB, 0xDA); hline(ix + 1, y + 1, iw - 2, A_LCDB, 0xC4); vput(ix + iw - 1, y + 1, A_LCDB, 0xBF);
         for (r = 3; r <= 8; r++) { vput(ix, y + r - 1, A_LCDB, 0xB3); vput(ix + iw - 1, y + r - 1, A_LCDB, 0xB3); }
@@ -4444,18 +5364,18 @@ static void cdplayer(void)
             vputsn(lx + 30, y + 4, A_LCDD, t, 15);
             fmt(t, "Disc %d:%02d", (int)(tot / 60), (int)(tot % 60));
             vputsn(lx + 30, y + 5, A_LCDD, t, 15);
-            /* track progress */
+
             n = 0;
             if ((playing || paused) && tl > 0) n = (mn * 60 + sc) * 44 / tl;
             if (n > 44) n = 44;
             for (i = 0; i < 44; i++) vput(lx + i, y + 7, i < n ? A_LCD : A_LCDD, i < n ? 0xDB : 0xB0);
-            /* volume */
+
             n = cdvol * 30 / 255;
             vputsn(x + 2, y + 10, A_DLG, " Volume", 8);
             for (i = 0; i < 30; i++) vput(x + 10 + i, y + 10, A_DLG, i < n ? 0xDB : 0xB0);
             fmt(t, " %3d%%", cdvol * 100 / 255);
             vputsn(x + 40, y + 10, A_DLG, t, w - 42);
-            /* tracks */
+
             for (i = 0; i < 32; i++) {
                 int tn = i + 1, cx0 = x + 3 + (i % 16) * 3, cy0 = y + 12 + i / 16;
                 if (tn >= cdfirst && tn <= cdlast) {
@@ -4464,7 +5384,7 @@ static void cdplayer(void)
                 } else vputsn(cx0, cy0, A_DLG, "", 3);
             }
         }
-        /* buttons */
+
         vputsn(x + 2, y + 11, A_DLG, "", w - 4);
         for (r = 15; r <= 17; r++) vputsn(x + 2, y + r - 1, A_DLG, "", w - 4);
         cdbtn(x + 3, y + 15, "\x11\x11", 0);
@@ -4521,14 +5441,9 @@ static void cdplayer(void)
     incd = 0;
 }
 
-/* ---------------- F2 menu: more things will be added here ----------------
- * 1) PicoGUS CD-Rom List: runs PGUSINIT.EXE /cdlist, shows the list and with
- *    Enter on an item runs PGUSINIT.EXE /cdload N (N = number of the item).
- */
 #define PGMAX 100
 #define PGLEN 72
 
-/* waits n tenths of a second */
 static void waitds(int n)
 {
     volatile unsigned __far *tick = (volatile unsigned __far *)MK_FP(0x40, 0x6C);
@@ -4537,8 +5452,6 @@ static void waitds(int n)
     while ((unsigned)(*tick - last) < t) { }
 }
 
-/* forces the CD driver to read the disc again (MSCDEX / SHSUCDX):
- * "reset drive" and media change check, several times */
 static void cdrefresh(void)
 {
     union REGS rg;
@@ -4562,7 +5475,6 @@ static void cdrefresh(void)
     }
 }
 
-/* runs a PicoGUS program with the output going to a temporary file */
 static void pgrun(const char *args, char *tmp)
 {
     char c[200];
@@ -4611,7 +5523,7 @@ static void pgcdlist(void)
         while (i && ln[n][i - 1] == ' ') i--;
         ln[n][i] = 0;
         if (!i) continue;
-        /* item number: at the start of the line */
+
         b[0] = 0;
         i = 0;
         while (ln[n][i] == ' ' || ln[n][i] == '[' || ln[n][i] == '#') i++;
@@ -4657,8 +5569,8 @@ static void pgcdlist(void)
     if (go >= 0) {
         fmt(b, "/cdload %d", go);
         pgrun(b, tmp);
-        refresh(0);
-        refresh(1);
+        recargar(0);
+        recargar(1);
         remove(tmp);
         cshape(1);
     }
@@ -4679,14 +5591,13 @@ static void domenuf2(void)
         else if (k == K_F2) { pgcdlist(); break; }
         else if (k == K_ENTER) {
             if (f == 0) pgcdlist();
-            else { cdrefresh(); refresh(0); refresh(1); }
+            else { cdrefresh(); recargar(0); recargar(1); }
             break;
         }
     }
     cshape(1);
 }
 
-/* ---------------- quick search Alt+letter ---------------- */
 static int altchar(unsigned k)
 {
     static const char r1[] = "QWERTYUIOP", r2[] = "ASDFGHJKL", r3[] = "ZXCVBNM";
@@ -4700,18 +5611,16 @@ static int altchar(unsigned k)
     return 0;
 }
 
-/* goes to the first item that starts with qs */
-static void quicksearch(PANEL *p)
+static void busqueda_rapida(PANEL *p)
 {
     int i, j;
     for (j = 0; j < p->n; j++) {
         i = (p->cur + j) % p->n;
-        if (!strnicmp(p->f[i].name, qs, qslen)) { p->cur = i; return; }
+        if (!strnicmp(p->brief == 2 && p->f[i].lfn[0] ? p->f[i].lfn : p->f[i].name, qs, qslen)) { p->cur = i; return; }
     }
-    qs[--qslen] = 0; /* no result: the letter is not added */
+    qs[--qslen] = 0;
 }
 
-/* ---------------- main ---------------- */
 int main(int argc, char **argv)
 {
     int have = 0, i, c;
@@ -4739,23 +5648,29 @@ int main(int argc, char **argv)
     vinit();
     saveusr();
     vbstart();
-    pan[0].x = 0;
-    pan[1].x = 40;
+    paneles[0].x = 0;
+    paneles[1].x = 40;
     if (!getcwd(cwd, 80)) strcpy(cwd, "C:\\");
     if (lsh && lsh->have) {
         _fmemcpy(&st, &lsh->u.s, sizeof st);
         have = 1;
+        cscheme = st.scheme;
+        mostrar_reloj = st.clock;
+        confirmar_salida = st.confx;
+        col = mono ? colm : (cscheme == 1 ? colc2 : (cscheme == 2 ? colm : colc));
     }
+    lfn_ok = lfn_detect();
     if (!have) loadini();
     for (i = 0; i < 2; i++) {
-        if (have) { pan[i].brief = st.brief[i]; pan[i].sort = st.sort[i]; }
-        strcpy(pan[i].path, have ? st.path[i] : cwd);
-        if (loaddir(&pan[i])) { strcpy(pan[i].path, cwd); loaddir(&pan[i]); }
-        else if (have) { pan[i].top = st.top[i]; findcur(&pan[i], st.cur[i]); }
-        fixtop(&pan[i]);
+        if (have) { paneles[i].brief = st.brief[i]; paneles[i].sort = st.sort[i]; }
+        if (paneles[i].brief == 2 && !lfn_ok) paneles[i].brief = 0;
+        strcpy(paneles[i].path, have ? st.path[i] : cwd);
+        if (cargar_directorio(&paneles[i])) { strcpy(paneles[i].path, cwd); cargar_directorio(&paneles[i]); }
+        else if (have) { paneles[i].top = st.top[i]; findcur(&paneles[i], st.cur[i]); }
+        fixtop(&paneles[i]);
     }
-    if (have) { act = st.act & 1; pan[0].brief = st.brief[0]; pan[1].brief = st.brief[1]; }
-    else act = 1;
+    if (have) { activo = st.activo & 1; paneles[0].brief = st.brief[0]; paneles[1].brief = st.brief[1]; }
+    else activo = 1;
     cshape(1);
     if (lsh && lsh->err) {
         drawall();
@@ -4776,11 +5691,11 @@ int main(int argc, char **argv)
         if (k == K_UP || k == K_DOWN || k == K_PGUP || k == K_PGDN || k == K_HOME ||
             k == K_END || k == K_LEFT || k == K_RIGHT) moved = 1;
         else needfull = 1;
-        p = &pan[act];
+        p = &paneles[activo];
         e = p->n ? &p->f[p->cur] : NULL;
         c = altchar(k);
         if (c) {
-            if (qslen < 12) { qs[qslen++] = (char)c; qs[qslen] = 0; quicksearch(p); }
+            if (qslen < 12) { qs[qslen++] = (char)c; qs[qslen] = 0; busqueda_rapida(p); }
             fixtop(p);
             continue;
         }
@@ -4788,20 +5703,20 @@ int main(int argc, char **argv)
         switch (k) {
         case K_UP:   p->cur--; break;
         case K_DOWN: p->cur++; break;
-        case K_PGUP: p->cur -= p->brief ? 3 * BROWS : PROWS - 1; break;
-        case K_PGDN: p->cur += p->brief ? 3 * BROWS : PROWS - 1; break;
-        case K_LEFT: if (p->brief && !cmdlen) p->cur -= BROWS; break;
-        case K_RIGHT: if (p->brief && !cmdlen) p->cur += BROWS; break;
-        case K_CF1: pan[0].brief ^= 1; fixtop(&pan[0]); saveini(); break;
-        case K_CF2: pan[1].brief ^= 1; fixtop(&pan[1]); saveini(); break;
+        case K_PGUP: p->cur -= p->brief == 1 ? 3 * BROWS : PROWS - 1; break;
+        case K_PGDN: p->cur += p->brief == 1 ? 3 * BROWS : PROWS - 1; break;
+        case K_LEFT: if (p->brief == 1 && !cmdlen) p->cur -= BROWS; break;
+        case K_RIGHT: if (p->brief == 1 && !cmdlen) p->cur += BROWS; break;
+        case K_CF1: nextmode(0); break;
+        case K_CF2: nextmode(1); break;
         case K_CTF3: case K_CTF4: case K_CTF5: case K_CTF6:
             p->sort = (k - K_CTF3) >> 8;
-            resort(p); saveini();
+            reordenar(p); saveini();
             break;
         case K_CTRLA: doattr(); break;
         case K_HOME: p->cur = 0; break;
         case K_END:  p->cur = p->n - 1; break;
-        case K_TAB:  act ^= 1; break;
+        case K_TAB:  activo ^= 1; break;
         case K_INS:
             if (e && strcmp(e->name, "..")) {
                 e->sel ^= 1;
@@ -4825,7 +5740,7 @@ int main(int argc, char **argv)
                 strcpy(nm, e->name);
                 runcmd(nm, stricmp(strrchr(nm, '.'), ".BAT") != 0);
             } else if (extlookup(e->name, fn)) {
-                /* own programs (in the NC directory): without going through the user screen */
+
                 quiet = extdir[0] && !strnicmp(fn, extdir, strlen(extdir));
                 runcmd(fn, 0);
                 quiet = 0;
@@ -4846,8 +5761,8 @@ int main(int argc, char **argv)
             if (e && !(e->attr & _A_SUBDIR)) {
                 mkpath(fn, p->path, e->name);
                 editor(fn, p->path);
-                refresh(0);
-                refresh(1);
+                recargar(0);
+                recargar(1);
             }
             break;
         case K_F2: domenuf2(); break;
@@ -4855,24 +5770,24 @@ int main(int argc, char **argv)
             if (e && !(e->attr & _A_SUBDIR)) { mkpath(fn, p->path, e->name); viewer(fn); }
             else if (e && strcmp(e->name, "..")) dirinfo(p, e);
             break;
-        case K_F5:  docopy(0); break;
-        case K_F6:  docopy(1); break;
+        case K_F5:  hacer_copia(0); break;
+        case K_F6:  hacer_copia(1); break;
         case K_F7:  domkdir(); break;
         case K_AF7: domkfile(); break;
         case K_AF6: dorename(); break;
         case K_CTRLF: dofind(); break;
         case K_CTRLD: docompare(); break;
-        case K_F8:  dodelete(); break;
+        case K_F8:  hacer_borrado(); break;
         case K_F9:  domenu(); break;
         case K_F10:
-            /* with confirmation (disabled):
-               if (confirm("Quit", "Quit NC ?")) quit(); */
+
             quit();
             break;
         case K_AF1: dodrive(0); break;
         case K_AF2: dodrive(1); break;
-        case K_CTRLR: refresh(0); refresh(1); break;
-        case K_CTRLO: showusr(); cshape(1); getkey(); break;
+        case K_CTRLR: recargar(0); recargar(1); break;
+        case K_CTRLO: mostrar_pantalla_usuario(); cshape(1); getkey(); break;
+        case K_CTRLU: intercambiar_paneles(); break;
         case K_CTRLC: calculator(); break;
         default:
             c = k & 0xFF;
@@ -4883,7 +5798,7 @@ int main(int argc, char **argv)
             break;
         }
         if (k == K_UP || k == K_DOWN || k == K_PGUP || k == K_PGDN) drainkey();
-        fixtop(&pan[act]);
+        fixtop(&paneles[activo]);
     }
     return 0;
 }

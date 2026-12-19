@@ -1,10 +1,4 @@
-/*
- * UTILS - utilities for NC (run from the Utils menu, keeping NC in the background)
- *   utils -agenda          calendar with notes (saved in AGENDA.TXT next to UTILS)
- *   utils -ascii           ASCII table
- *   utils -diff a b        compare two text files, side by side
- * OpenWatcom C89, small model. No printf or floating point.
- */
+
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -39,7 +33,6 @@
 #define K_ENTER 0x1C0D
 #define K_ESC   0x011B
 
-/* ---------------- video ---------------- */
 enum { H_DLG, H_INP, H_BTN, H_BTNF, H_ERR, H_ERSH, U_SEL, U_HOT, U_TODAY, U_TXT, U_DEL, U_INS, U_CHG,
        U_HDR, U_KEYN, U_KEYL, U_SEP, U_CHGHI, U_NOTE, U_DAYF };
 static unsigned char colc[] = { 0x30,0x0F,0x70,0x2F,0x4F,0x40,0x0F,0x3E,0x4F,0x1F,0x4F,0x2F,0x5F,0x30,0x07,0x30,0x19,0x5E,0x3F,0x1F };
@@ -249,7 +242,6 @@ static void buttonx(int x, int y, const char *s, int focus, int sh_)
 }
 #define button(x, y, s, f) buttonx(x, y, s, f, H_DLG)
 
-/* ---------------- keyboard ---------------- */
 static unsigned normkey(unsigned k)
 {
     if ((k & 0xFF) == 0xE0 && (k >> 8)) k &= 0xFF00;
@@ -265,7 +257,6 @@ static unsigned getkey(void)
     return normkey(_bios_keybrd(_KEYBRD_READ));
 }
 
-/* ---------------- dialogs ---------------- */
 static int askkey(const char *title, const char *l1)
 {
     int f = 0, c;
@@ -336,8 +327,6 @@ static int inputbox(const char *title, const char *prompt, char *buf, int max)
     }
 }
 
-
-/* ---------------- text files ---------------- */
 static char rb[512], wb[1024];
 static int rpos, rlen, wlen;
 
@@ -378,19 +367,18 @@ static int putln(int fd, const char *s)
     return 1;
 }
 
-static char udir[80];      /* directory of UTILS.EXE */
+static char udir[80];
 
-/* ======================= AGENDA ======================= */
 #define ELEN  50
 #define MAXN  200
 #define MAXE  50
 #define MAXC  60
-#define PER   11            /* visible lines per day */
+#define PER   11
 
 typedef struct { long key; char t[ELEN + 2]; } NOTE;
-typedef struct { long s, e; char t[ELEN + 2]; char w[62]; } EVENT;   /* w = guests separated by ", " */
+typedef struct { long s, e; char t[ELEN + 2]; char w[62]; } EVENT;
 typedef struct { char n[24]; char ph[18]; } CONT;
-typedef struct { int kind, idx; } ITEM;                              /* kind 0 note, 1 event */
+typedef struct { int kind, idx; } ITEM;
 static NOTE *notes;
 static EVENT *evs;
 static CONT *cts;
@@ -407,7 +395,6 @@ static int mdays(int y, int m)
     return (m == 2 && leap(y)) ? 29 : d[m - 1];
 }
 
-/* 0 = Monday */
 static int dow(int y, int m, int d)
 {
     static const int t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
@@ -501,7 +488,6 @@ static int hasevent(long key)
     return 0;
 }
 
-/* events and notes of a day */
 static int dayitems(long key, ITEM *it)
 {
     int i, c = 0;
@@ -531,7 +517,6 @@ static void cleanstr(char *s)
     for (; *s; s++) if (*s == '|' || *s == ';') *s = ',';
 }
 
-/* guests: list "A, B, C" */
 static int inwho(const char *w, const char *name)
 {
     int l = strlen(name);
@@ -574,7 +559,6 @@ static void addwho(char *w, const char *name)
     strcat(w, name);
 }
 
-/* manage contacts; sel >= 0 in "choose" mode for an event */
 static void contacts(EVENT *ev)
 {
     int cur = 0, top = 0, i, rows = 13;
@@ -664,7 +648,7 @@ static void agenda(void)
         cnt = dayitems(key, it);
         if (ni >= cnt) ni = cnt ? cnt - 1 : 0;
         box(bx, by, 62, 18, H_DLG, "Agenda");
-        /* calendar */
+
         i = fmt(b, "< %s %d >", mname[m - 1], y);
         vputsn(bx + 3 + (21 - i) / 2, by + 1, H_DLG, b, i);
         vputsn(bx + 3, by + 3, U_NOTE, "Mo Tu We Th Fr Sa Su", 20);
@@ -682,7 +666,7 @@ static void agenda(void)
             vputsn(x, yy, a, b, 2);
         }
         for (i = 1; i < 15; i++) vput(bx + 25, by + i, H_DLG, 0xB3);
-        /* events and notes */
+
         fmt(b, "Day %02d/%02d/%d", d, m, y);
         vputsn(bx + 27, by + 1, U_NOTE, b, 33);
         for (i = 0; i < cnt; i++) {
@@ -799,7 +783,6 @@ static void agenda(void)
     free(notes); free(evs); free(cts);
 }
 
-/* ======================= ASCII TABLE ======================= */
 static void asciitab(void)
 {
     int cur = 65, r, c, i, x = 11, y = 1, ch;
@@ -842,12 +825,11 @@ static void asciitab(void)
     }
 }
 
-/* ======================= COMPARE FILES ======================= */
 #define MAXL   600
 #define FBSZ   14000U
 #define WIN    60
 
-typedef struct { unsigned char t; int a, b; } ROW;   /* t: 0 same, 1 only in A, 2 only in B, 3 changed */
+typedef struct { unsigned char t; int a, b; } ROW;
 
 static char *fb[2];
 static unsigned *lo[2], *le[2], *lh[2];
@@ -879,7 +861,7 @@ static int loadf(int n, const char *name)
         tot += got;
     }
     close(fd);
-    /* a line takes at least 1 byte: no need for more tables than possible lines */
+
     mx = tot / 1 + 1 > MAXL ? MAXL : tot + 1;
     lo[n] = (unsigned *)malloc(mx * 2);
     le[n] = (unsigned *)malloc(mx * 2);
@@ -961,7 +943,6 @@ static void putline(int x, int y, int a, int n, int li, int w, int hs, int h0, i
     }
 }
 
-/* different part of two lines: between the equal prefix and suffix */
 static void chgrange(int i, int j, int *a0, int *a1, int *b0, int *b1)
 {
     unsigned la = le[0][i] - lo[0][i], lb = le[1][j] - lo[1][j], p = 0, s = 0;
@@ -981,7 +962,7 @@ static void difview(const char *na, const char *nb)
 
     cshape(0);
     for (;;) {
-        /* titles */
+
         vputsn(0, 0, U_HDR, "", 80);
         vputsn(1, 0, U_HDR, na, 37);
         vputsn(41, 0, U_HDR, nb, 38);
@@ -1004,7 +985,7 @@ static void difview(const char *na, const char *nb)
             putline(0, 1 + r, aa, 0, la, 39, hs, h0, h1);
             putline(40, 1 + r, ab, 1, lb, 40, hs, h2, h3);
         }
-        /* status */
+
         cur = 0;
         for (i = 0; i < nds; i++) if (ds[i] <= top + 2) cur = i + 1;
         if (!nds) fmt(b, " The files are the same");
@@ -1056,7 +1037,6 @@ static int diffmain(const char *a, const char *b)
     return 0;
 }
 
-/* ======================= main ======================= */
 int main(int argc, char **argv)
 {
     char *bs;
