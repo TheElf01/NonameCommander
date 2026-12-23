@@ -14,6 +14,7 @@
 #include <direct.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <process.h>
 
 static unsigned my_allocmem(unsigned paras, unsigned *seg)
 {
@@ -102,6 +103,7 @@ static void my_freemem(unsigned seg)
 #define K_CTRLD 0x2004
 #define K_ALTC  0x2E00
 #define K_CTRLP 0x1910
+#define K_CTRLK 0x250B
 
 #define ATTR_ALL (_A_SUBDIR|_A_HIDDEN|_A_SYSTEM|_A_RDONLY|_A_ARCH)
 
@@ -131,6 +133,7 @@ typedef struct {
     int brief[2];
     int sort[2];
     int scheme, clock, confx;
+    int imgdrv;
 } STATE;
 
 #pragma pack(1)
@@ -177,6 +180,8 @@ static char qs[13];
 static int qslen;
 static char selm[41] = "*.*";
 static STATE st;
+static int ddvalid;
+static char imgdrv;
 
 static const char *mainkeys[10] = { "","Extras","View","Edit","Copy","Move","MkDir","Delete","Menu","Quit" };
 static const char *altkeys[10] = { "DrvL","DrvR","","","","Rename","MkFile","","","" };
@@ -313,12 +318,9 @@ static unsigned getkey(void)
         if (vbon && !_bios_keybrd(_KEYBRD_READY)) vbflush();
         while (!_bios_keybrd(_KEYBRD_READY)) {
             if (clockon && *tick - last >= 18) { last = *tick; drawclock(0); vbflush(); }
-
-            if (clockon) {
+            {
                 int al = (*(unsigned char __far *)MK_FP(0x40, 0x17) & 8) != 0;
                 if (al != shownalt) { dibujar_teclas(al ? altkeys : mainkeys); vbflush(); }
-                if (al) altarmed = 1;
-                else if (altarmed) { altarmed = 0; return K_F9; }
             }
         }
         k = _bios_keybrd(_KEYBRD_READ);
@@ -355,6 +357,8 @@ static void cshape(int on)
     r.x.cx = on ? (mono ? 0x0B0C : 0x0607) : 0x2000;
     int86(0x10, &r, &r);
 }
+
+
 
 static void vinit(void)
 {
@@ -446,6 +450,7 @@ static void vput(int x, int y, int a, int c)
     vdirty = 1;
     vid[y * 80 + x] = ((unsigned)col[a] << 8) | (unsigned char)c;
 }
+
 
 static void hline(int x, int y, int w, int a, int c)
 {
@@ -891,19 +896,67 @@ static void lfn_names(PANEL *p)
     int86x(0x21, &r, &r, &sr);
 }
 
+static char jpath[8][68];
+static int njoin;
+
+static unsigned char __far *getlol(void)
+{
+    union REGS r;
+    struct SREGS s;
+    segread(&s);
+    r.h.ah = 0x52;
+    intdosx(&r, &r, &s);
+    return (unsigned char __far *)MK_FP(s.es, r.x.bx);
+}
+
+static void loadjoins(void)
+{
+    unsigned char __far *lol, __far *cds, __far *c;
+    int d, n, esz = 0x58;
+    njoin = 0;
+    if (_osmajor < 3) return;
+    if (_osmajor == 3) esz = 0x51;
+    lol = getlol();
+    n = lol[0x21];
+    cds = *(unsigned char __far * __far *)(lol + 0x16);
+    if (!cds || FP_OFF(cds) == 0xFFFF) return;
+    for (d = 0; d < n && njoin < 8; d++) {
+        c = cds + d * esz;
+        if (*(unsigned __far *)(c + 0x43) & 0x2000) {
+            _fstrncpy((char __far *)jpath[njoin], (char __far *)c, 67);
+            jpath[njoin][67] = 0;
+            njoin++;
+        }
+    }
+}
+
+static int isjoined(const char *dir, const char *name)
+{
+    char b[100];
+    int i;
+    if (!njoin) return 0;
+    mkpath(b, dir, name);
+    for (i = 0; i < njoin; i++)
+        if (!stricmp(b, jpath[i])) return 1;
+    return 0;
+}
+
 static int cargar_directorio(PANEL *p)
 {
     struct find_t ft;
     char pat[90];
     unsigned rc;
     FENT *e;
+    int Hay_up = 0;
 
+    loadjoins();
     mkpath(pat, p->path, "*.*");
     rc = _dos_findfirst(pat, ATTR_ALL, &ft);
     if (rc && rc != 2 && rc != 0x12) return -1;
     free(p->f);
     p->f = NULL; p->cap = 0; p->n = 0; p->nsel = 0;
     while (!rc) {
+        if (!strcmp(ft.name, "..")) Hay_up = 1;
         if (strcmp(ft.name, ".")) {
             if (p->n == p->cap) {
                 if (p->cap >= MAXF) break;
@@ -923,6 +976,24 @@ static int cargar_directorio(PANEL *p)
             e->tim = ft.wr_time;
         }
         rc = _dos_findnext(&ft);
+    }
+    if (!Hay_up && strlen(p->path) > 3)
+    {
+        if (p->n == p->cap) {
+            e = (FENT *)realloc(p->f, (p->cap + 1) * sizeof(FENT));
+            if (e) { p->f = e; p->cap++; }
+        }
+        if (p->n < p->cap)
+        {
+            e = &p->f[p->n++];
+            strcpy(e->name, "..");
+            e->lfn[0] = 0;
+            e->attr = _A_SUBDIR;
+            e->sel = 0;
+            e->size = 0;
+            e->date = 0;
+            e->tim = 0;
+        }
     }
     if (p->brief == 2 && lfn_ok) lfn_names(p);
     cursort = p->sort;
@@ -1039,6 +1110,7 @@ static void dibujar_fila(PANEL *p, int i, int r)
             if (k < p->n) {
                 e = &p->f[k];
                 if (!strcmp(e->name, "..")) strcpy(sz, "  UP-DIR");
+                else if ((e->attr & _A_SUBDIR) && isjoined(p->path, e->name)) strcpy(sz, "  <JOIN>");
                 else if (e->attr & _A_SUBDIR) strcpy(sz, "   <DIR>");
                 else if (e->size < 100000000L) fmt(sz, "%9ld", e->size);
                 else fmt(sz, "%7ldK", e->size >> 10);
@@ -1064,6 +1136,7 @@ static void dibujar_fila(PANEL *p, int i, int r)
                 if (*s == '.') { s++; j = 9; while (*s && j < 12) nm[j++] = *s++; }
             }
             if (!strcmp(e->name, "..")) fmt(sz, " %cUP--DIR%c", 0x10, 0x11);
+            else if ((e->attr & _A_SUBDIR) && isjoined(p->path, e->name)) fmt(sz, " %c JOINED%c", 0x10, 0x11);
             else if (e->attr & _A_SUBDIR) fmt(sz, " %cSUB-DIR%c", 0x10, 0x11);
             else fmt(sz, "%10ld", e->size);
             fmt(b, "%s%c%s%c%02u-%02u-%02u%c%02u:%02u", nm, 0xB3, sz, 0xB3,
@@ -1462,6 +1535,7 @@ static void savestate(void)
     st.scheme = cscheme;
     st.clock = mostrar_reloj;
     st.confx = confirmar_salida;
+    st.imgdrv = imgdrv;
     _fmemcpy(&lsh->u.s, &st, sizeof st);
     lsh->have = 1;
 }
@@ -1530,6 +1604,7 @@ static void runcmd(const char *c, int direct)
     }
     if (lsh) { lsh->run = 1; exit(1); }
 
+    ddvalid = 0;
     _nheapshrink();
     vbstop();
     system(c);
@@ -1674,20 +1749,98 @@ static void execline(char *c)
     cmd[0] = 0; cmdlen = 0;
 }
 
-static int getiob(void)
+static unsigned cbseg, cbsz;
+static int pg_on, pg_last, pg_del, pg_force;
+static unsigned pg_t0;
+static const char *pg_title, *pg_verb;
+static char pg_name[90], pg_dest[90];
+
+static unsigned pg_ticks(void)
 {
+    return *(unsigned __far *)MK_FP(0x40, 0x6C);
+}
+
+static void pg_begin(const char *title, const char *verb, int del)
+{
+    pg_title = title; pg_verb = verb; pg_del = del;
+    pg_on = 0; pg_last = -1; pg_name[0] = 0; pg_dest[0] = 0;
+    pg_t0 = pg_ticks();
+}
+
+static void pg_line(int y, const char *s)
+{
+    char t[48];
+    int l = strlen(s);
+    if (l > 40) { fmt(t, "...%s", s + l - 37); l = 40; }
+    else strcpy(t, s);
+    vputsn(19, y, A_DLG, "", 42);
+    vputsn(19 + (42 - l) / 2, y, A_DLG, t, l);
+}
+
+static void pg_paint_gauge(void)
+{
+    int i, f = pg_last < 0 ? 0 : pg_last;
+    for (i = 0; i < 34; i++) vput(23 + i, 15, A_DLG, i < f ? 0xDB : 0xB0);
+}
+
+static void pg_show(void)
+{
+    if (!pg_on) {
+        if (!pg_force && pg_ticks() - pg_t0 < 5) return;
+        box(18, 8, 44, 10, A_DLG, pg_title);
+        pg_on = 1;
+        pg_line(10, pg_verb);
+        pg_paint_gauge();
+    }
+    pg_line(11, pg_name);
+    pg_line(12, pg_dest[0] ? "to" : "");
+    pg_line(13, pg_dest);
+    vbflushq();
+}
+
+static void pg_text(const char *name, const char *dest)
+{
+    char *b = strrchr(name, '\\');
+    strcpy(pg_name, b && b[1] ? b + 1 : name);
+    strcpy(pg_dest, dest ? dest : "");
+    pg_show();
+}
+
+static void pg_gauge(unsigned long done, unsigned long total)
+{
+    int f = total ? (int)(done * 34UL / total) : 34;
+    if (f > 34) f = 34;
+    if (f == pg_last) return;
+    pg_last = f;
+    if (!pg_on) { pg_show(); if (!pg_on) return; }
+    pg_paint_gauge();
+    vbflushq();
+}
+
+static int getiob_x(int Solo_far)
+{
+    unsigned seg;
+    cbseg = 0;
+    iob = NULL;
+    if (!_dos_allocmem(3840, &seg)) { cbseg = seg; cbsz = 61440U; }
+    if (Solo_far && cbseg) return 0;
+
     iobsz = 16384;
     while (iobsz >= 1024) {
         iob = (char *)malloc(iobsz);
         if (iob) return 0;
         iobsz >>= 1;
     }
+    if (cbseg) { _dos_freemem(cbseg); cbseg = 0; }
     msgbox("Error", "Out of memory");
     return -1;
 }
 
+static int getiob(void) { return getiob_x(0); }
+
 static void freeiob(void)
 {
+    if (cbseg) { _dos_freemem(cbseg); cbseg = 0; }
     free(iob);
     iob = NULL;
 }
@@ -1699,6 +1852,8 @@ static int overwrite(void)
     if (ovall || !exists(dp)) return 1;
     fmt(t, "%.45s already exists", dp);
     k = askkey("Warning", t, "Y = yes   N = no   A = all   Esc = cancel", "YNA");
+    drawall();
+    pg_on = 0; pg_force = 1;
     if (k == 27) { abortf = 1; return -1; }
     if (k == 'N') return 0;
     if (k == 'A') ovall = 1;
@@ -1734,28 +1889,40 @@ static char cptext[64];
 static int copyfile(void)
 {
     char t[100];
-    int fi, fo, n, k;
+    int fi, fo, k;
+    unsigned n, w;
     unsigned dt, tm;
+    unsigned long total, done = 0;
 
     if (!stricmp(sp, dp)) { msgbox("Error", "Source and destination are the same file"); return -1; }
     if (opt_newer && exists(dp) && !srcnewer()) return 0;
     k = overwrite();
     if (k < 0) return -1;
     if (k == 0) return 0;
-    status("Copying", sp);
+    pg_text(sp, dp);
     fi = open(sp, O_RDONLY | O_BINARY);
     if (fi < 0) { fmt(t, "Cannot open %.40s", sp); msgbox("Error", t); return -1; }
     _dos_setfileattr(dp, _A_NORMAL);
     fo = open(dp, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, S_IREAD | S_IWRITE);
     if (fo < 0) { close(fi); fmt(t, "Cannot create %.40s", dp); msgbox("Error", t); return -1; }
+    total = filelength(fi);
+    pg_last = -1;
+    pg_gauge(0, total);
     for (;;) {
-        n = read(fi, iob, iobsz);
-        if (n <= 0) break;
-        if (write(fo, iob, n) != n) {
+        if (cbseg) {
+            if (_dos_read(fi, MK_FP(cbseg, 0), cbsz, &n)) n = 0;
+        } else n = (unsigned)read(fi, iob, iobsz);
+        if (n == 0) break;
+        if (cbseg) {
+            if (_dos_write(fo, MK_FP(cbseg, 0), n, &w)) w = 0;
+        } else w = (unsigned)write(fo, iob, n);
+        if (w != n) {
             close(fi); close(fo); remove(dp);
             msgbox("Error", "Write error (disk full?)");
             return -1;
         }
+        done += n;
+        pg_gauge(done, total);
         if (escpressed()) {
             close(fi); close(fo); remove(dp);
             abortf = 1;
@@ -1834,7 +2001,7 @@ static int delitem(unsigned attr)
         if (rmdir(sp)) { msgbox("Error", "Cannot delete directory"); return -1; }
         return 0;
     }
-    status("Deleting", sp);
+    if (pg_del) pg_text(sp, NULL);
     if (attr & (_A_RDONLY | _A_HIDDEN | _A_SYSTEM)) _dos_setfileattr(sp, _A_NORMAL);
     if (remove(sp)) { msgbox("Error", "Cannot delete file"); return -1; }
     return 0;
@@ -2336,8 +2503,11 @@ static void hacer_copia(int mv)
             return;
         }
     }
-    if (getiob()) return;
+    drawall();
+    if (getiob_x(1)) return;
     ovall = opt_newer; abortf = 0;
+    pg_force = 0;
+    pg_begin(mv ? "Move" : "Copy", mv ? "Moving the file or directory" : "Copying the file or directory", 0);
     for (i = 0; i < p->n && !abortf; i++) {
         if (!issel(p, i)) continue;
         e = &p->f[i];
@@ -2349,6 +2519,7 @@ static void hacer_copia(int mv)
     freeiob();
     recargar(0);
     recargar(1);
+    drawall();
 }
 
 static void hacer_borrado(void)
@@ -2356,20 +2527,28 @@ static void hacer_borrado(void)
     PANEL *p = &paneles[activo];
     char t[60];
     int i, cnt;
+    unsigned long done;
 
     cnt = countsel(p);
     if (!cnt) return;
     if (cnt == 1 && !p->nsel) fmt(t, "Delete %s ?", p->f[p->cur].name);
     else fmt(t, "Delete %d items ?", cnt);
     if (!confirm("Delete", t)) return;
+    drawall();
     abortf = 0;
+    pg_force = 0;
+    pg_begin("Delete", "Deleting the file or directory", 1);
+    done = 0;
     for (i = 0; i < p->n && !abortf; i++) {
         if (!issel(p, i)) continue;
         mkpath(sp, p->path, p->f[i].name);
+        pg_gauge(done, cnt);
         if (delitem(p->f[i].attr)) break;
+        done++;
     }
     recargar(0);
     recargar(1);
+    drawall();
 }
 
 static int shortname_valid(const char *s)
@@ -2472,6 +2651,371 @@ static void domkdir(void)
     findcur(p, nm);
 }
 
+#define DDMAXI 256
+
+typedef struct {
+    int n;
+    char name[13];
+    unsigned mb;
+} DDITEM;
+
+typedef struct {
+    char let;
+    int n;
+    char join[68];
+} DDLET;
+
+static DDITEM __far *ddit;
+static int ddn, ddhave = -1, ddnl;
+static DDLET ddl[8];
+static char ddmode;
+static unsigned long ddfree, ddbig;
+static char ddout[60];
+
+static int ddisk_here(void)
+{
+    unsigned char __far *h;
+    int guard = 0;
+    if (ddhave >= 0) return ddhave;
+    ddhave = 0;
+    h = getlol() + 0x22;
+    while (FP_OFF(h) != 0xFFFF && guard++ < 200) {
+        if (!_fmemcmp(h + 13, "DDSK", 4)) { ddhave = 1; break; }
+        h = *(unsigned char __far * __far *)h;
+    }
+    return ddhave;
+}
+
+static int bootdrv(void)
+{
+    union REGS r;
+    r.x.ax = 0x3305;
+    intdos(&r, &r);
+    return r.h.dl >= 1 && r.h.dl <= 26 ? 'A' + r.h.dl - 1 : 'C';
+}
+
+static void ddline(char *l)
+{
+    char *f[6];
+    int n = 0;
+    DDITEM it;
+    f[n++] = l;
+    while (*l && n < 6) {
+        if (*l == '|') { *l = 0; f[n++] = l + 1; }
+        l++;
+    }
+    if ((f[0][0] == 'C' || f[0][0] == 'P') && n >= 3) {
+        ddmode = f[0][0];
+        ddfree = strtoul(f[1], NULL, 10);
+        ddbig = strtoul(f[2], NULL, 10);
+    } else if (f[0][0] == 'I' && n >= 4 && ddn < DDMAXI) {
+        it.n = atoi(f[1]);
+        strncpy(it.name, f[2], 12);
+        it.name[12] = 0;
+        it.mb = (unsigned)atoi(f[3]);
+        _fmemcpy(&ddit[ddn++], &it, sizeof it);
+    } else if (f[0][0] == 'L' && n >= 3 && ddnl < 8) {
+        ddl[ddnl].let = f[1][0];
+        ddl[ddnl].n = atoi(f[2]);
+        strncpy(ddl[ddnl].join, n >= 4 ? f[3] : "", 67);
+        ddl[ddnl].join[67] = 0;
+        ddnl++;
+    }
+}
+
+static int ddrun(const char *args, int parse)
+{
+    char tmp[90], a[110], *av[8], *t, b[128], line[100];
+    const char *tp;
+    int fd, sv, rc, n = 0, k, ln = 0, i;
+    tp = getenv("TEMP");
+    if (tp && strlen(tp) < 70) {
+        strcpy(tmp, tp);
+        if (tmp[strlen(tmp) - 1] != '\\') strcat(tmp, "\\");
+    } else fmt(tmp, "%c:\\", bootdrv());
+    strcat(tmp, "NCDD.TMP");
+    strncpy(a, args, 109);
+    a[109] = 0;
+    av[n++] = "DMOUNT.EXE";
+    for (t = strtok(a, " "); t && n < 7; t = strtok(NULL, " ")) av[n++] = t;
+    av[n] = NULL;
+    ddout[0] = 0;
+    fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_BINARY, S_IREAD | S_IWRITE);
+    if (fd < 0) { strcpy(ddout, "Cannot create NCDD.TMP"); return -1; }
+    setdrv(bootdrv());
+    chdir("\\");
+    sv = dup(1);
+    dup2(fd, 1);
+    rc = spawnvp(P_WAIT, "DMOUNT.EXE", (const char * const *)av);
+    dup2(sv, 1);
+    close(sv);
+    if (rc == -1) {
+        close(fd);
+        remove(tmp);
+        strcpy(ddout, "DMOUNT.EXE not found");
+        return -1;
+    }
+    if (parse) {
+        if (!ddit) ddit = (DDITEM __far *)_fmalloc(DDMAXI * sizeof(DDITEM));
+        ddn = 0;
+        ddnl = 0;
+        ddmode = 0;
+        if (!ddit) parse = 0;
+    }
+    lseek(fd, 0L, SEEK_SET);
+    while ((k = read(fd, b, sizeof b)) > 0) {
+        for (i = 0; i < k; i++) {
+            if (b[i] == '\r') continue;
+            if (b[i] == '\n') {
+                line[ln] = 0;
+                if (parse) ddline(line);
+                else if (!ddout[0]) { strncpy(ddout, line, 59); ddout[59] = 0; }
+                ln = 0;
+            } else if (ln < 99) line[ln++] = b[i];
+        }
+    }
+    close(fd);
+    remove(tmp);
+    if (parse && rc == 0 && ddmode) ddvalid = 1;
+    if (rc && !ddout[0]) strcpy(ddout, "DMOUNT error");
+    return rc;
+}
+
+static int ddload(void)
+{
+    ddvalid = 0;
+    if (ddrun("/B", 1) != 0) { msgbox("DDISK", ddout); return -1; }
+    return 0;
+}
+
+static DDLET *ddletof(int c)
+{
+    int i;
+    for (i = 0; i < ddnl; i++)
+        if (ddl[i].let == toupper(c)) return &ddl[i];
+    return NULL;
+}
+
+static DDLET *ddmounted(int n)
+{
+    int i;
+    for (i = 0; i < ddnl; i++)
+        if (ddl[i].n == n) return &ddl[i];
+    return NULL;
+}
+
+static int ddfreelet(void)
+{
+    int i;
+    for (i = 0; i < ddnl; i++)
+        if (!ddl[i].n && !ddl[i].join[0] && toupper(paneles[0].path[0]) != ddl[i].let &&
+            toupper(paneles[1].path[0]) != ddl[i].let) return ddl[i].let;
+    return 0;
+}
+
+static void ddfixpanels(void)
+{
+    int i;
+    char b[4];
+    for (i = 0; i < 2; i++) {
+        recargar(i);
+        if (!paneles[i].n && strlen(paneles[i].path) <= 3) {
+            fmt(b, "%c:\\", bootdrv());
+            chpanel(&paneles[i], b, NULL);
+        }
+    }
+}
+
+static void ddleave(int c)
+{
+    int i;
+    char b[4];
+    fmt(b, "%c:\\", bootdrv());
+    for (i = 0; i < 2; i++)
+        if (toupper(paneles[i].path[0]) == toupper(c)) chpanel(&paneles[i], b, NULL);
+}
+
+static int ddumount(DDLET *l)
+{
+    char a[90];
+    if (l->join[0]) fmt(a, "%s /U", l->join);
+    else {
+        ddleave(l->let);
+        fmt(a, "%c: /U", l->let);
+    }
+    if (ddrun(a, 0)) { msgbox("DDISK", ddout); return -1; }
+    if (toupper(imgdrv) == l->let) imgdrv = 0;
+    return 0;
+}
+
+static void ddopenimg(PANEL *p, const char *name)
+{
+    char a[110], fn[100];
+    int c;
+    if (ddload()) return;
+    c = ddfreelet();
+    if (!c) { msgbox("DDISK", "No free DDISK drive"); return; }
+    mkpath(fn, p->path, name);
+    fmt(a, "%c: %s", c, fn);
+    if (ddrun(a, 0)) { msgbox("DDISK", ddout); return; }
+    ddvalid = 0;
+    imgdrv = (char)c;
+    fmt(a, "%c:", c);
+    cdpanel(activo, a);
+}
+
+static void ddautoclose(void)
+{
+    char a[8];
+    if (!imgdrv) return;
+    if (toupper(paneles[0].path[0]) == imgdrv || toupper(paneles[1].path[0]) == imgdrv) return;
+    fmt(a, "%c: /U", imgdrv);
+    imgdrv = 0;
+    ddrun(a, 0);
+    ddvalid = 0;
+}
+
+static int ddopen(DDITEM *it, int target)
+{
+    DDLET *l = ddmounted(it->n);
+    char a[90];
+    int c;
+    if (l) {
+        if (l->join[0]) return chpanel(&paneles[activo], l->join, NULL);
+        fmt(a, "%c:", l->let);
+        cdpanel(activo, a);
+        return 0;
+    }
+    c = target ? target : ddfreelet();
+    if (!c) { msgbox("DDISK", "No free DDISK drive"); return -1; }
+    fmt(a, "%c: %d", c, it->n);
+    if (ddrun(a, 0)) { msgbox("DDISK", ddout); return -1; }
+    ddvalid = 0;
+    fmt(a, "%c:", c);
+    cdpanel(activo, a);
+    return 0;
+}
+
+static int ddjoin(DDITEM *it)
+{
+    PANEL *p = &paneles[activo];
+    char path[70], a[90];
+    if (ddmounted(it->n)) { msgbox("DDISK", "Already mounted"); return -1; }
+    if (ddletof(p->path[0])) fmt(path, "%c:\\%s", bootdrv(), it->name);
+    else mkpath(path, p->path, it->name);
+    path[66] = 0;
+    strupr(path);
+    if (!inputbox("Join", "Directory:", path, 66) || !path[0]) return -1;
+    strupr(path);
+    fmt(a, "%s %d", path, it->n);
+    if (ddrun(a, 0)) { msgbox("DDISK", ddout); return -1; }
+    ddvalid = 0;
+    return chpanel(p, path, NULL);
+}
+
+static void ddrow(int y, DDITEM *it, int sel)
+{
+    DDLET *l = ddmounted(it->n);
+    char b[70], w[40];
+    w[0] = 0;
+    if (l) {
+        if (l->join[0]) fmt(w, "%.38s", l->join);
+        else fmt(w, "%c:", l->let);
+    }
+    fmt(b, " %3d  %-12s %5u MB  %-38s", it->n, it->name, it->mb, w);
+    vputsn(9, y, sel ? A_SELD : A_DLG, b, 62);
+}
+
+static void ddmenu(int target)
+{
+    int cur = 0, top = 0, i, rows = 13, done = 0, ct, k2;
+    unsigned k;
+    char t[70], a[90], nm[16], sz[8];
+    DDITEM it;
+    if (ddload()) return;
+    cshape(0);
+    for (;;) {
+        ct = ddmode == 'C';
+        if (cur >= ddn) cur = ddn - 1;
+        if (cur < 0) cur = 0;
+        if (cur < top) top = cur;
+        if (cur >= top + rows) top = cur - rows + 1;
+        drawall();
+        cshape(0);
+        if (target) fmt(t, "DDISK - mount on %c:", target);
+        else strcpy(t, "DDISK");
+        box(8, 3, 64, 18, A_DLG, t);
+        if (ct) fmt(t, " Container, free %lu MB, largest %lu MB", ddfree, ddbig);
+        else strcpy(t, " Partitions");
+        vputsn(9, 4, A_DLG, t, 62);
+        for (i = 0; i < rows; i++) {
+            if (top + i < ddn) {
+                _fmemcpy(&it, &ddit[top + i], sizeof it);
+                ddrow(5 + i, &it, top + i == cur);
+            } else vputsn(9, 5 + i, A_DLG, "", 62);
+        }
+        if (!ddn) vputsn(11, 5, A_DLG, ct ? "No images. C = new image" : "No partitions", 58);
+        vputsn(9, 19, A_DLG, ct ? " Enter Open  J Join  U Unmount  C New  K Delete  N Rename" :
+                                 " Enter Open  J Join  U Unmount", 62);
+        k = getkey();
+        k2 = toupper(k & 0xFF);
+        if (k == K_ESC) break;
+        if (k == K_UP) cur--;
+        else if (k == K_DOWN) cur++;
+        else if (k == K_PGUP) cur -= rows - 1;
+        else if (k == K_PGDN) cur += rows - 1;
+        else if (k == K_HOME) cur = 0;
+        else if (k == K_END) cur = ddn - 1;
+        else if (ct && k2 == 'C') {
+            nm[0] = 0;
+            strcpy(sz, "500");
+            if (inputbox2("New image", "Name (8.3)", nm, 12, "Size MB (4-2047)", sz, 4) && nm[0]) {
+                fmt(a, "/C:%s %s", sz, nm);
+                box(10, 10, 60, 3, A_DLG, "DDISK");
+                vputsn(12, 11, A_DLG, "Creating image...", 56);
+                vbflushq();
+                if (ddrun(a, 0)) msgbox("DDISK", ddout);
+                if (ddload()) break;
+            }
+        } else if (ddn && k == K_ENTER) {
+            _fmemcpy(&it, &ddit[cur], sizeof it);
+            if (!ddopen(&it, target)) { done = 1; break; }
+            if (ddload()) break;
+        } else if (ddn && !target && k2 == 'J') {
+            _fmemcpy(&it, &ddit[cur], sizeof it);
+            if (!ddjoin(&it)) { done = 1; break; }
+            if (ddload()) break;
+        } else if (ddn && !target && k2 == 'U') {
+            DDLET *l;
+            _fmemcpy(&it, &ddit[cur], sizeof it);
+            l = ddmounted(it.n);
+            if (l) {
+                ddumount(l);
+                if (ddload()) break;
+                ddfixpanels();
+            }
+        } else if (ddn && ct && !target && k2 == 'K') {
+            _fmemcpy(&it, &ddit[cur], sizeof it);
+            fmt(t, "Delete image %s?", it.name);
+            if (confirm("DDISK", t)) {
+                fmt(a, "/K %d", it.n);
+                if (ddrun(a, 0)) msgbox("DDISK", ddout);
+                if (ddload()) break;
+            }
+        } else if (ddn && ct && !target && k2 == 'N') {
+            _fmemcpy(&it, &ddit[cur], sizeof it);
+            strcpy(nm, it.name);
+            if (inputbox("Rename", "New name (8.3):", nm, 12) && nm[0]) {
+                fmt(a, "/N %d %s", it.n, nm);
+                if (ddrun(a, 0)) msgbox("DDISK", ddout);
+                if (ddload()) break;
+            }
+        }
+    }
+    cshape(1);
+    if (!done) ddfixpanels();
+}
+
 static int listdrives(char *dr)
 {
     union REGS r;
@@ -2491,28 +3035,54 @@ static int listdrives(char *dr)
     return k;
 }
 
+static void ddinfo(int c, char *o)
+{
+    DDLET *l = ddletof(c);
+    int i;
+    DDITEM it;
+    o[0] = 0;
+    if (!l) return;
+    if (!l->n) { strcpy(o, "DDISK, empty"); return; }
+    if (l->n < 0) { strcpy(o, "DDISK, image file"); return; }
+    for (i = 0; i < ddn; i++) {
+        _fmemcpy(&it, &ddit[i], sizeof it);
+        if (it.n == l->n) { fmt(o, "%s  %u MB", it.name, it.mb); return; }
+    }
+}
+
 static void dodrive(int i)
 {
-    char dr[28], a[3], t[4];
-    int n, sel = 0, w, x, x0, j, c;
+    char dr[28], a[3], t[4], inf[40];
+    int n, sel = 0, w, x, x0, j, c, dd, h;
     unsigned k;
+    DDLET *l;
 
     n = listdrives(dr);
     if (!n) return;
+    dd = ddisk_here();
+    if (dd && !ddvalid && ddrun("/B", 1)) dd = 0;
     for (j = 0; j < n; j++) if (dr[j] == toupper(paneles[i].path[0])) sel = j;
     w = n * 3 + 4;
-    if (w < 20) w = 20;
+    if (w < (dd ? 30 : 20)) w = dd ? 30 : 20;
     if (w > 80) w = 80;
+    h = dd ? 4 : 3;
     x = paneles[i].x + (40 - w) / 2;
     if (x < 0) x = 0;
     if (x + w > 80) x = 80 - w;
     x0 = x + (w - n * 3) / 2;
     cshape(0);
     for (;;) {
-        box(x, 9, w, 3, A_DLG, "Drive");
+        box(x, 9, w, h, A_DLG, "Drive");
         for (j = 0; j < n; j++) {
             fmt(t, " %c ", dr[j]);
             vputsn(x0 + j * 3, 10, j == sel ? A_SELD : A_DLG, t, 3);
+        }
+        if (dd) {
+            ddinfo(dr[sel], inf);
+            j = strlen(inf);
+            if (j > w - 2) j = w - 2;
+            vputsn(x + 1, 11, A_DLG, "", w - 2);
+            vputsn(x + (w - j) / 2, 11, A_DLG, inf, j);
         }
         k = getkey();
         if (k == K_ESC) { cshape(1); return; }
@@ -2528,6 +3098,13 @@ static void dodrive(int i)
     cshape(1);
     j = dr[sel];
 
+    if (dd && (l = ddletof(j)) != NULL && !l->n) {
+        int sv = activo;
+        activo = i;
+        ddmenu(j);
+        activo = sv;
+        return;
+    }
     if (toupper(paneles[1 - i].path[0]) == j) {
         chpanel(&paneles[i], paneles[1 - i].path, NULL);
         return;
@@ -2845,7 +3422,7 @@ static void docompare(void)
 enum { M_SEP, M_SELDIRS, M_SELFILES, M_FULL, M_BRIEF, M_LFN, M_NAME, M_EXT, M_DATE, M_SIZE, M_UNSORT, M_REREAD, M_DRIVE,
        M_VIEW, M_EDIT, M_COPY, M_MOVE, M_MKDIR, M_MKFILE, M_DEL, M_RENAME, M_MASS, M_SPLIT, M_JOIN, M_ATTR,
        M_SELGRP, M_DESELGRP, M_INVERT, M_QUIT, M_FORMAT, M_LABEL, M_COPYDISK, M_FIND, M_COMPDIR, M_SWAP, M_PANELS, M_SYSINFO,
-       M_EDEXT, M_CALC, M_CD, M_AGENDA, M_ASCII, M_COMPFILES, M_CELLS, M_CONFIG, M_ABOUT };
+       M_EDEXT, M_CALC, M_CD, M_AGENDA, M_ASCII, M_COMPFILES, M_CELLS, M_CONFIG, M_ABOUT, M_DDISK };
 
 typedef struct { const char *txt; const char *key; int id; } MITEM;
 
@@ -2865,7 +3442,7 @@ static const MITEM mi_files[] = {
     { "", "", M_SEP }, { "Quit", "F10", M_QUIT }
 };
 static const MITEM mi_disk[] = { { "Format diskette", "", M_FORMAT }, { "Label disk", "", M_LABEL }, { "", "", M_SEP },
-    { "Copy diskette", "", M_COPYDISK } };
+    { "Copy diskette", "", M_COPYDISK }, { "", "", M_SEP }, { "DDISK", "Ctrl+K", M_DDISK } };
 static const MITEM mi_cmds[] = {
     { "Find files", "Ctrl+F", M_FIND }, { "Compare dirs", "Ctrl+D", M_COMPDIR }, { "", "", M_SEP },
     { "Swap panels", "Ctrl+U", M_SWAP }, { "Panels on/off", "Ctrl+O", M_PANELS }, { "System info", "", M_SYSINFO },
@@ -3515,6 +4092,10 @@ static void menurun(int m, int it)
     case M_FORMAT: dofmt(); break;
     case M_LABEL: dolabel(); break;
     case M_COPYDISK: dodiskcopy(0, 1); break;
+    case M_DDISK:
+        if (ddisk_here()) ddmenu(0);
+        else msgbox("DDISK", "DDISK.SYS not loaded");
+        break;
     case M_FIND: dofind(); break;
     case M_COMPDIR: docompare(); break;
     case M_SWAP: intercambiar_paneles(); break;
@@ -5655,6 +6236,7 @@ int main(int argc, char **argv)
         _fmemcpy(&st, &lsh->u.s, sizeof st);
         have = 1;
         cscheme = st.scheme;
+        imgdrv = (char)st.imgdrv;
         mostrar_reloj = st.clock;
         confirmar_salida = st.confx;
         col = mono ? colm : (cscheme == 1 ? colc2 : (cscheme == 2 ? colm : colc));
@@ -5739,6 +6321,8 @@ int main(int argc, char **argv)
             } else if (isexec(e->name)) {
                 strcpy(nm, e->name);
                 runcmd(nm, stricmp(strrchr(nm, '.'), ".BAT") != 0);
+            } else if (strrchr(e->name, '.') && !stricmp(strrchr(e->name, '.'), ".img") && ddisk_here()) {
+                ddopenimg(p, e->name);
             } else if (extlookup(e->name, fn)) {
 
                 quiet = extdir[0] && !strnicmp(fn, extdir, strlen(extdir));
@@ -5789,6 +6373,10 @@ int main(int argc, char **argv)
         case K_CTRLO: mostrar_pantalla_usuario(); cshape(1); getkey(); break;
         case K_CTRLU: intercambiar_paneles(); break;
         case K_CTRLC: calculator(); break;
+        case K_CTRLK:
+            if (ddisk_here()) ddmenu(0);
+            else msgbox("DDISK", "DDISK.SYS not loaded");
+            break;
         default:
             c = k & 0xFF;
             if (!cmdlen && c == '+') doselect(1);
@@ -5798,6 +6386,7 @@ int main(int argc, char **argv)
             break;
         }
         if (k == K_UP || k == K_DOWN || k == K_PGUP || k == K_PGDN) drainkey();
+        if (imgdrv) ddautoclose();
         fixtop(&paneles[activo]);
     }
     return 0;
